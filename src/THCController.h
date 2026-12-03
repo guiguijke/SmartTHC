@@ -9,17 +9,22 @@
 
 #include <Arduino.h>
 #include <AccelStepper.h>
-#include <ArduPID.h>
 #include "Config.h"
 #include "SpeedMonitor.h"
 
-// Anti-dive event for display notification
-struct AntiDiveEvent {
-    bool active;
-    unsigned long startTime;
-    bool justActivated;
+enum class AntiDiveEndReason : uint8_t {
+    None,
+    VoltageReturned,
+    Disarmed,
+};
 
-    AntiDiveEvent() : active(false), startTime(0), justActivated(false) {}
+// Anti-dive event for display and serial notification
+struct AntiDiveEvent {
+    bool active = false;
+    uint32_t startTime = 0;
+    bool justActivated = false;
+    AntiDiveEndReason endReason = AntiDiveEndReason::None;
+    uint32_t endTime = 0;
 };
 
 class THCController {
@@ -30,8 +35,9 @@ public:
     void begin();
 
     // Main update (called at 1kHz)
-    void update(unsigned long currentTime);
+    void update(uint32_t currentTime);
     void setSpeedMonitor(SpeedMonitor* monitor);
+    void setWatchdogReady(bool ready) { watchdogReady = ready; }
 
     // Motor update (called as often as possible)
     void runMotor();
@@ -59,7 +65,15 @@ public:
     bool isPlasmaStabilized() const { return plasmaStabilized; }
     bool isArcDetected() const { return arcDetected; }
     bool isTHCActive() const { return thcActive; }
+    bool isWatchdogReady() const { return watchdogReady; }
+    bool isZOwnershipReady() const { return zOwnership == ZOwnership::THC; }
+    bool isAdcVoltageValid() const { return adcVoltageValid; }
     bool isAntiDiveActive() const { return antiDiveActive; }
+    bool isAntiDiveHolding() const { return antiDiveHolding; }
+    bool isAntiDiveReturnRequired() const { return antiDiveReturnRequired; }
+    bool isIdleForSettings() const {
+        return adcVoltageValid && !plasmaPinLow && !arcDetected && !antiDiveReturnRequired;
+    }
     bool isSlowFilterConverged() const { return slowFilterConverged; }
     bool isEnableLow() const { return enablePinLow; }
     bool isTHCOff() const { return thcOff; }
@@ -89,13 +103,17 @@ private:
     AccelStepper stepper;
 
     // PID
-    ArduPID pid;
     double Setpoint;
     double Input;
     double Output;
     double Kp;
     double Ki;
     double Kd;
+    bool pidHasSample;
+    uint32_t lastPidSampleTimeUs;
+    double lastPidInput;
+    double lastPidError;
+    double pidIntegral;
 
     // Parameters
     float voltageCorrectionFactor;
@@ -104,7 +122,6 @@ private:
     float fastVoltage;
     float slowVoltage;
     float uncorrectedFast;
-    float uncorrectedSlow;
 
     // Fast filter state
     float lastFastInput;
@@ -117,7 +134,7 @@ private:
     int slowAverageIdx;
     float slowAverageSum;
     bool slowAverageReady;
-    unsigned long lastSlowSampleTime;
+    uint32_t lastSlowSampleTime;
 
     // Slow filter
     float slowSamples[N_SLOW];
@@ -133,31 +150,43 @@ private:
     bool arcDetected;
     bool thcOff;
     bool plasmaStabilized;
-    bool lastPlasmaStabilized;
-    unsigned long plasmaActiveTime;
+    bool plasmaTimingStarted;
+    uint32_t plasmaActiveTime;
 
     // THC state
     bool thcActive;
-    bool lastThcActive;
-    unsigned long thcActiveStartTime;
-    long zReferencePosition;        // stepper.currentPosition() snapshot at THC activation
+    uint32_t thcActiveStartTime;
+    bool antiDiveStartDelayPassed;
+    long zReferencePosition;        // stepper.currentPosition() snapshot when plasma stabilizes
     SpeedMonitor* speedMonitor;
+    bool watchdogReady;
 
     // Re-stabilization after THC_OFF -> THC_ON
     bool prevThcOff;                    // previous thcOff state
     bool thcOnStabilized;               // true when re-stab delay has elapsed
-    unsigned long thcOnTransitionTime;   // transition timestamp
+    uint32_t thcOnTransitionTime;        // transition timestamp
 
     // Cut-motion gate (last computed value, exposed for diagnostics)
     bool cutMotionGateReady;
 
+    enum class ZOwnership : uint8_t { CNC, Settling, THC };
+    ZOwnership zOwnership;
+    uint32_t zRelayTransitionTimeUs;
+
     // Anti-dive
     bool antiDiveActive;
+    bool antiDiveHolding;
+    bool antiDiveReturnRequired;
     bool antiDivePending;               // drop detected, awaiting confirmation
-    unsigned long antiDivePendingStartTime;
-    unsigned long antiDiveStartTime;
-    float voltageAtActivation;
+    uint32_t antiDivePendingStartTime;
+    uint32_t antiDiveStartTime;
+    float antiDiveRawReturnLimit;
+    enum class AntiDiveRecovery : uint8_t { None, VoltageReturned, ArcEnded };
+    AntiDiveRecovery antiDiveRecovery;
+    uint32_t antiDiveRecoveryStartTime;
     bool justAntiDiveActivated;
+    AntiDiveEndReason antiDiveEndReason;
+    uint32_t antiDiveEndTime;
 
     // Slow-filter convergence gate (prevents false anti-dive at cut start)
     bool slowFilterConverged;
@@ -165,16 +194,21 @@ private:
 
     // Warm-up
     bool adcWarmedUp;
-    unsigned long adcStartTime;
+    uint32_t adcStartTime;
+    bool adcVoltageValid;
 
     // Internal methods
-    void readAndFilterVoltage(unsigned long currentTime);
-    void updateAntiDive(unsigned long currentTime);
-    void updatePlasmaState(unsigned long currentTime);
-    void updateTHCState(unsigned long currentTime);
+    void readAndFilterVoltage();
+    void updateSlowFilter(uint32_t currentTime);
+    void updateAntiDive(uint32_t currentTime);
+    void updateAntiDiveRecovery(uint32_t currentTime);
+    void finishAntiDive(uint32_t currentTime, AntiDiveEndReason reason);
+    void updatePlasmaState(uint32_t currentTime);
+    void updateTHCState(uint32_t currentTime);
     void updateRelays();
-    void controlMotor(unsigned long currentTime);
-    void normalTHCControl();
+    void stopMotor();
+    void normalTHCControl(uint32_t sampleTimeUs);
+    void resetPid();
     void reseedSlowFilter(float avgRaw);
 };
 

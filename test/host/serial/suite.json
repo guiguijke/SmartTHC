@@ -1,0 +1,11 @@
+{
+  "sources": [
+    "test/host/serial/test.cpp",
+    "src/SerialCommand.cpp",
+    "src/EEPROMManager.cpp",
+    "src/SpeedMonitor.cpp",
+    "src/THCController.cpp"
+  ],
+  "includes": ["test/host/peripheral_support", "src"],
+  "defines": ["USE_IMPERIAL=0"]
+}

@@ -18,7 +18,7 @@ public:
     void begin();
 
     // Periodic update (called in loop)
-    void update(unsigned long currentTime);
+    void update(uint32_t currentTime);
 
     // Getters
     float getFilteredSpeed() const { return filteredSpeed; }
@@ -33,7 +33,7 @@ public:
     // Speed state
     bool isSpeedOK() const { return speedState; }
     bool isCutMotionDetected() const { return cutMotionDetected; }
-    bool hasCutMotionStableSince(unsigned long timestamp) const;
+    bool isCutMotionReady(uint32_t currentTime);
     unsigned long getCutMotionStartTime() const { return cutMotionStartTime; }
 
     // Interrupt handlers (static for attachInterrupt)
@@ -44,8 +44,8 @@ private:
     // Step counters (volatile as modified by ISR)
     static volatile uint16_t stepCountX;
     static volatile uint16_t stepCountY;
-    static volatile unsigned long lastStepXTime;
-    static volatile unsigned long lastStepYTime;
+    static volatile uint32_t lastStepXTime;
+    static volatile uint32_t lastStepYTime;
 
     // Speed calculation
     float cutSpeed;
@@ -54,9 +54,10 @@ private:
     float filteredSpeed;
     bool speedState;
     bool cutMotionDetected;
+    bool cutMotionReady;
     bool motionPending;
-    unsigned long motionPendingStartTime;
-    unsigned long cutMotionStartTime;
+    uint32_t motionPendingStartTime;
+    uint32_t cutMotionStartTime;
 
     // Filter
     float speedReadings[SPEED_FILTER_SIZE];
@@ -64,10 +65,10 @@ private:
     float sumSpeedReadings;
 
     // Timing
-    unsigned long lastSpeedTime;
-    unsigned long lastStepTime;
+    uint32_t lastSpeedTime;
+    uint32_t lastStepTime;
 
-    void calculateSpeed(unsigned long currentTime);
+    void calculateSpeed(uint32_t currentTime);
 };
 
 #endif // SPEED_MONITOR_H

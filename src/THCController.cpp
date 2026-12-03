@@ -24,11 +24,15 @@ THCController::THCController()
     , Kp(DEFAULT_KP)
     , Ki(DEFAULT_KI)
     , Kd(DEFAULT_KD)
+    , pidHasSample(false)
+    , lastPidSampleTimeUs(0)
+    , lastPidInput(0.0)
+    , lastPidError(0.0)
+    , pidIntegral(0.0)
     , voltageCorrectionFactor(DEFAULT_CORRECTION_FACTOR)
     , fastVoltage(0.0f)
     , slowVoltage(0.0f)
     , uncorrectedFast(0.0f)
-    , uncorrectedSlow(0.0f)
     , lastFastInput(0.0f)
     , fastAverageIdx(0)
     , fastAverageReady(false)
@@ -46,27 +50,37 @@ THCController::THCController()
     , arcDetected(false)
     , thcOff(false)
     , plasmaStabilized(false)
-    , lastPlasmaStabilized(false)
+    , plasmaTimingStarted(false)
     , plasmaActiveTime(0)
     , thcActive(false)
-    , lastThcActive(false)
     , thcActiveStartTime(0)
+    , antiDiveStartDelayPassed(false)
     , zReferencePosition(0)
     , speedMonitor(nullptr)
+    , watchdogReady(false)
     , prevThcOff(false)
     , thcOnStabilized(true)
     , thcOnTransitionTime(0)
     , cutMotionGateReady(false)
+    , zOwnership(ZOwnership::CNC)
+    , zRelayTransitionTimeUs(0)
     , antiDiveActive(false)
+    , antiDiveHolding(false)
+    , antiDiveReturnRequired(false)
     , antiDivePending(false)
     , antiDivePendingStartTime(0)
     , antiDiveStartTime(0)
-    , voltageAtActivation(0.0f)
+    , antiDiveRawReturnLimit(0.0f)
+    , antiDiveRecovery(AntiDiveRecovery::None)
+    , antiDiveRecoveryStartTime(0)
     , justAntiDiveActivated(false)
+    , antiDiveEndReason(AntiDiveEndReason::None)
+    , antiDiveEndTime(0)
     , slowFilterConverged(false)
     , slowFilterSamplesSinceReseed(0)
     , adcWarmedUp(false)
     , adcStartTime(0)
+    , adcVoltageValid(false)
 {
     // Initialize slowSamples array
     for (int i = 0; i < N_SLOW; i++) {
@@ -108,19 +122,15 @@ void THCController::begin() {
     stepper.setMaxSpeed(STEPPER_MAX_SPEED);
     stepper.setAcceleration(STEPPER_ACCELERATION);
 
-    // Configure PID
-    pid.begin(&Input, &Output, &Setpoint, Kp, Ki, Kd);
-    pid.setOutputLimits(PID_OUTPUT_MIN, PID_OUTPUT_MAX);
-    pid.setWindUpLimits(PID_WINDUP_MIN, PID_WINDUP_MAX);
-
     // ADC resolution
-    analogReadResolution(14);
+    analogReadResolution(VOLTAGE_ADC_BITS);
 
     // Start ADC warm-up
     adcStartTime = millis();
+    zRelayTransitionTimeUs = micros();
 }
 
-void THCController::update(unsigned long currentTime) {
+void THCController::update(uint32_t currentTime) {
     // ADC warm-up
     if (!adcWarmedUp) {
         if (currentTime - adcStartTime >= 1000) {
@@ -128,27 +138,23 @@ void THCController::update(unsigned long currentTime) {
         }
     }
 
-    // Read and filter voltage
-    readAndFilterVoltage(currentTime);
-
-    // Update anti-dive state
+    const uint32_t sampleTimeUs = micros();
+    readAndFilterVoltage();
+    updatePlasmaState(currentTime);
+    updateSlowFilter(currentTime);
+    updateTHCState(currentTime);
+    updateRelays();
     updateAntiDive(currentTime);
 
-    // Update plasma state
-    updatePlasmaState(currentTime);
-
-    // Update THC state
-    updateTHCState(currentTime);
-
-    // Drive Z-ownership relays AFTER thcActive is computed so they reflect
-    // the current tick's gating decision, not the previous one.
-    updateRelays();
-
-    // Control motor
-    controlMotor(currentTime);
+    if (isZOwnershipReady() && !antiDiveActive) {
+        normalTHCControl(sampleTimeUs);
+    }
 }
 
 void THCController::runMotor() {
+    if (!watchdogReady || !thcActive || !isZOwnershipReady()) {
+        return;
+    }
     // The motor is driven by two different AccelStepper modes depending on
     // state, and they MUST NOT both pump steps at the same time:
     //
@@ -167,8 +173,10 @@ void THCController::runMotor() {
     // glitching. antiDiveActive takes precedence over thcActive here, which
     // keeps the two regimes clean.
     if (antiDiveActive) {
-        stepper.run();
-    } else if (thcActive) {
+        if (!antiDiveHolding) {
+            stepper.run();
+        }
+    } else {
         stepper.runSpeed();
     }
 }
@@ -182,15 +190,36 @@ void THCController::reseedSlowFilter(float avgRaw) {
         slowSamples[i] = avgRaw;
     }
     slowSum = avgRaw * N_SLOW;
-    slowLp = avgRaw * voltageCorrectionFactor;
+    slowLp = avgRaw;
+    slowVoltage = slowLp * voltageCorrectionFactor;
     slowIdx = 0;
     slowInit = true;
 }
 
-void THCController::readAndFilterVoltage(unsigned long currentTime) {
+void THCController::readAndFilterVoltage() {
     // Raw ADC reading — one sample per PID tick (1 kHz)
-    int reading = analogRead(PLASMA_VOLTAGE);
-    float raw = (reading / 16383.0f) * 5.0f * DEFAULT_VOLTAGEDIVIDER;
+    const int reading = analogRead(PLASMA_VOLTAGE);
+    if (reading < 0 || reading >= VOLTAGE_ADC_MAX) {
+        // Check the raw rail before trimming outliers. Require a fresh window
+        // before any gate can use the voltage again.
+        adcVoltageValid = false;
+        fastAverageIdx = 0;
+        fastAverageReady = false;
+        lastFastInput = 0.0f;
+        uncorrectedFast = 0.0f;
+        fastVoltage = 0.0f;
+        Input = 0.0;
+        arcDetected = false;
+        slowAverageIdx = 0;
+        slowAverageSum = 0.0f;
+        slowAverageReady = false;
+        for (float& sample : slowAverageSamples) {
+            sample = 0.0f;
+        }
+        return;
+    }
+    const float raw = (reading / static_cast<float>(VOLTAGE_ADC_MAX)) *
+                      5.0f * DEFAULT_VOLTAGEDIVIDER;
 
     // === FAST filter trimmed rolling average + EMA (PID input) ===
     // Maintain a rolling window of raw ADC values. Once full, reject the
@@ -201,6 +230,7 @@ void THCController::readAndFilterVoltage(unsigned long currentTime) {
 
     if (fastAverageIdx == 0) {
         fastAverageReady = true;
+        adcVoltageValid = true;
     }
 
     float fastRaw = raw;
@@ -224,7 +254,7 @@ void THCController::readAndFilterVoltage(unsigned long currentTime) {
     Input = fastVoltage;
 
     // Arc detection from the fast voltage.
-    arcDetected = (fastVoltage > ARC_THRESHOLD);
+    arcDetected = adcVoltageValid && fastVoltage > ARC_THRESHOLD;
 
     // === SLOW filter rolling average ===
     // The slow filter needs a stable 100 Hz input (10 ms period). Maintain
@@ -239,29 +269,16 @@ void THCController::readAndFilterVoltage(unsigned long currentTime) {
     if (slowAverageIdx == 0) {
         slowAverageReady = true;
     }
+}
 
-    // === SLOW filter gating ===
-    // The slow filter (200-sample avg + LP, used as the anti-dive reference)
-    // must only advance while the plasma is physically cutting. Gating on
-    // arcDetected alone is not enough: ARC_THRESHOLD is 10 V, and after
-    // PLASMA_PIN goes HIGH the inductive tail of the cut head keeps
-    // fastVoltage above 10 V for several hundred ms, polluting the buffer
-    // with garbage readings (seen in the field: slow frozen at 31.8 V
-    // instead of ~122 V). Gate on the GCode-commanded plasma pin as well,
-    // and re-seed on every off→on transition so the anti-dive reference
-    // starts from a genuine arc reading.
-    //
-    // plasmaPinLow is refreshed in updatePlasmaState which runs after this
-    // function, so we read its previous-iteration value here (<1 ms stale
-    // at 1 kHz, acceptable).
-    const bool gateNow = plasmaPinLow && arcDetected;
-
-    // Freeze the slow reference while an anti-dive lift is in progress.
-    // Integrating void/high-voltage samples during the lift pollutes the
-    // reference and causes immediate re-triggers when the lift times out.
-    if (gateNow && slowAverageReady &&
-        (currentTime - lastSlowSampleTime >= SLOW_SAMPLE_INTERVAL_MS) &&
-        !antiDiveActive) {
+void THCController::updateSlowFilter(uint32_t currentTime) {
+    if (!plasmaPinLow || !arcDetected) {
+        slowGateWasOn = false;
+        return;
+    }
+    // Keep the pre-void reference through the lift and any timeout hold.
+    if (slowAverageReady && !antiDiveReturnRequired &&
+        currentTime - lastSlowSampleTime >= SLOW_SAMPLE_INTERVAL_MS) {
 
         float avgRaw = slowAverageSum / SLOW_AVERAGE_SIZE;
 
@@ -284,142 +301,177 @@ void THCController::readAndFilterVoltage(unsigned long currentTime) {
         }
 
         float slowRawAvg = slowSum / N_SLOW;
-        uncorrectedSlow = slowRawAvg;
-        slowVoltage = ALPHA_SLOW * (slowRawAvg * voltageCorrectionFactor) +
-                      (1.0f - ALPHA_SLOW) * slowLp;
-        slowLp = slowVoltage;
+        slowLp = ALPHA_SLOW * slowRawAvg + (1.0f - ALPHA_SLOW) * slowLp;
+        slowVoltage = slowLp * voltageCorrectionFactor;
 
         lastSlowSampleTime = currentTime;
+        slowGateWasOn = true;
     }
-    // When the gate is off, slow* values are held at their last on-arc
-    // value — better than having them drift toward ambient noise.
-
-    slowGateWasOn = gateNow;
 }
 
-void THCController::updateAntiDive(unsigned long currentTime) {
-    // Conditions required for anti-dive to be considered
-    bool canActivate = (adcWarmedUp &&
-                        plasmaPinLow &&
-                        plasmaStabilized &&
-                        thcActive &&
-                        slowFilterConverged &&
-                        (currentTime - thcActiveStartTime >= ANTI_DIVE_IGNORE_AFTER_START_MS));
-
-    // Relative threshold: scales with plasma operating voltage. A hard minimum
-    // keeps low-setpoint setups safe.
-    float dropThreshold = max(ANTI_DIVE_THRESHOLD_MIN, (float)Setpoint * ANTI_DIVE_THRESHOLD_RATIO);
-    bool dropDetected = (fastVoltage > slowVoltage + dropThreshold);
-
-    // Activation with temporal confirmation: ignore short spikes (< 100 ms)
-    // that are likely noise or normal transients. Only commit to a lift if
-    // the drop condition persists.
-    if (!antiDiveActive) {
-        if (canActivate && dropDetected) {
-            if (!antiDivePending) {
-                antiDivePending = true;
-                antiDivePendingStartTime = currentTime;
-            } else if (currentTime - antiDivePendingStartTime >= ANTI_DIVE_CONFIRM_MS) {
-                antiDiveActive = true;
-                justAntiDiveActivated = true;
-                antiDiveStartTime = currentTime;
-                voltageAtActivation = slowVoltage;
-                antiDivePending = false;
-
-                // Emergency lift: command Z to retract by ANTI_DIVE_LIFT_STEPS using
-                // an aggressive speed/accel envelope so the move completes in tens of
-                // ms — fast enough to clear the previously-cut piece before the torch
-                // dives into it on the way back over metal. Positive steps = up
-                // (verified against the original monolithic firmware).
-                stepper.setMaxSpeed(ANTI_DIVE_LIFT_SPEED);
-                stepper.setAcceleration(ANTI_DIVE_LIFT_ACCEL);
-                stepper.moveTo(stepper.currentPosition() + ANTI_DIVE_LIFT_STEPS);
-            }
-        } else {
-            // Drop condition disappeared before confirmation -> cancel pending
-            antiDivePending = false;
+void THCController::updateAntiDive(uint32_t currentTime) {
+    if (!thcActive || !isZOwnershipReady()) {
+        antiDivePending = false;
+        if (antiDiveActive) {
+            finishAntiDive(currentTime, AntiDiveEndReason::Disarmed);
         }
     }
 
-    // Anti-dive deactivation
+    updateAntiDiveRecovery(currentTime);
+    if (!thcActive || !isZOwnershipReady()) {
+        return;
+    }
+
     if (antiDiveActive) {
-        bool shouldDeactivate = (fastVoltage <= voltageAtActivation + RETURN_THRESHOLD) ||
-                               (currentTime - antiDiveStartTime >= MAX_ANTI_DIVE_DURATION);
-
-        if (shouldDeactivate) {
-            antiDiveActive = false;
-            justAntiDiveActivated = false;
-
-            // Restore the PID motion envelope and cancel any unfinished lift
-            // travel so the next normalTHCControl tick can resume without
-            // fighting a stale position target.
-            stepper.setMaxSpeed(STEPPER_MAX_SPEED);
-            stepper.setAcceleration(STEPPER_ACCELERATION);
-            stepper.moveTo(stepper.currentPosition());
-            // Clear the speed left over from the lift envelope so runSpeed()
-            // (pumped by runMotor() as soon as antiDiveActive clears) can't
-            // emit stale steps before the next PID tick sets a fresh speed.
-            stepper.setSpeed(0);
-
-            // Re-seed the slow reference with the current arc voltage so the
-            // next anti-dive decision compares against the post-lift condition,
-            // not the pre-lift reference. Resetting the convergence gate also
-            // provides a 500 ms cooldown before anti-dive can re-arm.
-            reseedSlowFilter(uncorrectedFast);
-            slowFilterSamplesSinceReseed = 0;
-            slowFilterConverged = false;
+        if (!antiDiveHolding && currentTime - antiDiveStartTime >= MAX_ANTI_DIVE_DURATION) {
+            stopMotor();
+            antiDiveHolding = true;
         }
+        return;
+    }
+    if (antiDiveReturnRequired) {
+        // A temporary gate loss returns the relays to the CNC. Reopening the
+        // gate over the same void restores the hold without another lift.
+        antiDiveActive = true;
+        antiDiveHolding = true;
+        return;
+    }
+
+    const float dropThreshold = max(ANTI_DIVE_THRESHOLD_MIN,
+                                    static_cast<float>(Setpoint) * ANTI_DIVE_THRESHOLD_RATIO);
+    if (currentTime - thcActiveStartTime >= ANTI_DIVE_IGNORE_AFTER_START_MS) {
+        antiDiveStartDelayPassed = true;
+    }
+    if (!adcWarmedUp || !slowFilterConverged || !antiDiveStartDelayPassed ||
+        fastVoltage <= slowVoltage + dropThreshold) {
+        antiDivePending = false;
+        return;
+    }
+
+    if (!antiDivePending) {
+        antiDivePending = true;
+        antiDivePendingStartTime = currentTime;
+        return;
+    }
+    if (currentTime - antiDivePendingStartTime < ANTI_DIVE_CONFIRM_MS) {
+        return;
+    }
+
+    antiDiveActive = true;
+    antiDiveReturnRequired = true;
+    justAntiDiveActivated = true;
+    antiDivePending = false;
+    antiDiveStartTime = currentTime;
+    antiDiveEndReason = AntiDiveEndReason::None;
+    antiDiveEndTime = 0;
+    antiDiveRawReturnLimit = slowLp + RETURN_THRESHOLD / voltageCorrectionFactor;
+
+    // Discard the previous velocity and acceleration history before creating
+    // the retract target. The lift must begin in the positive direction.
+    resetPid();
+    stopMotor();
+    stepper.setMaxSpeed(ANTI_DIVE_LIFT_SPEED);
+    stepper.setAcceleration(ANTI_DIVE_LIFT_ACCEL);
+    stepper.moveTo(stepper.currentPosition() + ANTI_DIVE_LIFT_STEPS);
+}
+
+void THCController::updateAntiDiveRecovery(uint32_t currentTime) {
+    if (!antiDiveReturnRequired) {
+        return;
+    }
+
+#if ARC_OK_PIN
+    const bool arcEnded = !plasmaPinLow;
+#else
+    // In voltage-only mode a saturated or unverified reading cannot prove
+    // that a cut has ended. Require a sustained reading below arc detection.
+    const bool arcEnded = adcVoltageValid && !arcDetected;
+#endif
+    AntiDiveRecovery recovery = AntiDiveRecovery::None;
+    if (arcEnded) {
+        recovery = AntiDiveRecovery::ArcEnded;
+    } else if (plasmaPinLow && arcDetected && uncorrectedFast <= antiDiveRawReturnLimit) {
+        recovery = AntiDiveRecovery::VoltageReturned;
+    }
+
+    if (recovery != antiDiveRecovery) {
+        antiDiveRecovery = recovery;
+        antiDiveRecoveryStartTime = currentTime;
+    }
+    if (recovery == AntiDiveRecovery::None) {
+        return;
+    }
+    const uint32_t confirmDelay = recovery == AntiDiveRecovery::ArcEnded ?
+                                  ANTI_DIVE_ARC_OFF_CONFIRM_MS : ANTI_DIVE_RETURN_CONFIRM_MS;
+    if (currentTime - antiDiveRecoveryStartTime < confirmDelay) {
+        return;
+    }
+
+    antiDiveReturnRequired = false;
+    antiDiveRecovery = AntiDiveRecovery::None;
+    if (antiDiveActive) {
+        finishAntiDive(currentTime, AntiDiveEndReason::VoltageReturned);
+    } else if (recovery == AntiDiveRecovery::VoltageReturned) {
+        reseedSlowFilter(uncorrectedFast);
     }
 }
 
-void THCController::updatePlasmaState(unsigned long currentTime) {
+void THCController::finishAntiDive(uint32_t currentTime, AntiDiveEndReason reason) {
+    antiDiveActive = false;
+    antiDiveHolding = false;
+    justAntiDiveActivated = false;
+    antiDiveEndReason = reason;
+    antiDiveEndTime = currentTime;
+
+    stopMotor();
+    stepper.setMaxSpeed(STEPPER_MAX_SPEED);
+    stepper.setAcceleration(STEPPER_ACCELERATION);
+    resetPid();
+
+    if (reason == AntiDiveEndReason::VoltageReturned) {
+        reseedSlowFilter(uncorrectedFast);
+    }
+    slowFilterSamplesSinceReseed = 0;
+    slowFilterConverged = false;
+}
+
+void THCController::updatePlasmaState(uint32_t currentTime) {
     // Read inputs
 #if ARC_OK_PIN
     plasmaPinLow = (digitalRead(PLASMA_PIN) == LOW);
 #else
-    plasmaPinLow = (fastVoltage > ARC_OK_FALLBACK_VOLTAGE);
+    plasmaPinLow = adcVoltageValid && fastVoltage > ARC_OK_FALLBACK_VOLTAGE;
 #endif
     enablePinLow = (digitalRead(ENABLE_PIN) == LOW);
     thcOff = (digitalRead(THC_OFF_PIN) == HIGH);
 
     // Stabilization handling
-    if (plasmaPinLow && !plasmaStabilized) {
-        if (plasmaActiveTime == 0) {
+    const bool plasmaReady = plasmaPinLow && adcVoltageValid;
+    if (plasmaReady && !plasmaStabilized) {
+        if (!plasmaTimingStarted) {
+            plasmaTimingStarted = true;
             plasmaActiveTime = currentTime;
         }
         if (currentTime - plasmaActiveTime >= STABILIZATION_DELAY) {
             plasmaStabilized = true;
-            if (!lastPlasmaStabilized) {
-                pid.reset();
-                // Snapshot the Z position at the moment the arc stabilizes —
-                // this is the cut-start height. The LCD Z field reports the
-                // delta from this reference. Anchoring on plasmaStabilized (not
-                // thcActive) keeps the reference frozen through cut-motion-gate
-                // flicker at corners, anti-dive lifts, and THC_OFF toggles, and
-                // it resets cleanly between cuts when the arc drops.
-                zReferencePosition = stepper.currentPosition();
-                // Re-seed the slow filter with the current stabilized voltage
-                // instead of the pierce voltage (~145 V). This prevents the
-                // anti-dive reference from taking ~2 s to converge and causing
-                // false triggers during the first seconds of cutting.
-                if (slowAverageReady) {
-                    reseedSlowFilter(uncorrectedFast);
-                    slowFilterSamplesSinceReseed = 0;
-                    slowFilterConverged = false;
-                }
+            // Anchor the LCD Z reference before motion gating can flicker at
+            // corners. Start the slow reference with the stabilized voltage.
+            zReferencePosition = stepper.currentPosition();
+            if (slowAverageReady && !antiDiveReturnRequired) {
+                reseedSlowFilter(uncorrectedFast);
+                slowFilterSamplesSinceReseed = 0;
+                slowFilterConverged = false;
             }
         }
-    } else if (!plasmaPinLow) {
-        plasmaActiveTime = 0;
+    } else if (!plasmaReady) {
+        plasmaTimingStarted = false;
         plasmaStabilized = false;
         slowFilterConverged = false;
         slowFilterSamplesSinceReseed = 0;
     }
-
-    lastPlasmaStabilized = plasmaStabilized;
 }
 
-void THCController::updateTHCState(unsigned long currentTime) {
+void THCController::updateTHCState(uint32_t currentTime) {
     // Detect THC_OFF -> THC_ON transition (thcOff goes from false to true)
     if (thcOff && !prevThcOff) {
         // THC just re-enabled: enforce re-stabilization delay
@@ -436,87 +488,94 @@ void THCController::updateTHCState(unsigned long currentTime) {
     }
     prevThcOff = thcOff;
 
-    cutMotionGateReady = true;
-    if (speedMonitor != nullptr) {
-        if (currentTime >= THC_AFTER_CUT_START_DELAY) {
-            unsigned long requiredCutStartTime = currentTime - THC_AFTER_CUT_START_DELAY;
-            cutMotionGateReady = speedMonitor->hasCutMotionStableSince(requiredCutStartTime);
-        } else {
-            cutMotionGateReady = false;
-        }
-    }
+    cutMotionGateReady = speedMonitor != nullptr && speedMonitor->isCutMotionReady(currentTime);
 
     // Determine new THC state (thcOnStabilized prevents immediate activation)
-    bool thcActiveNew = thcOff && thcOnStabilized && enablePinLow &&
-                        plasmaPinLow && plasmaStabilized && arcDetected && cutMotionGateReady;
+    const bool thcActiveNew = watchdogReady && adcVoltageValid && thcOff && thcOnStabilized &&
+                              enablePinLow && plasmaPinLow && plasmaStabilized && arcDetected &&
+                              cutMotionGateReady;
 
     // PID start/stop handling
-    if (thcActiveNew != lastThcActive) {
+    if (thcActiveNew != thcActive) {
+        resetPid();
         if (thcActiveNew) {
-            pid.start();
-            pid.reset();
             thcActiveStartTime = currentTime;
-            // Z reference is now snapshotted at the plasmaStabilized rising
-            // edge (cut start), not here — see updatePlasmaState(). Anchoring
-            // it on thcActive caused the readout to re-zero at every corner
-            // because thcActive flickers with the cut-motion gate.
-        } else {
-            pid.stop();
+            antiDiveStartDelayPassed = false;
         }
-        lastThcActive = thcActiveNew;
     }
 
     thcActive = thcActiveNew;
 }
 
 void THCController::updateRelays() {
-    // SWITCH1/SWITCH2 transfer Z ownership to the THC.
-    //
-    // They follow thcActive — NOT plasmaPinLow — so the CNC keeps ownership
-    // of Z through the pierce phase and the descent to cut height. The THC
-    // only takes the Z axis over once the full gating chain has cleared
-    // (arc detected + stabilized + THC_ON re-stab + cut-motion gate), i.e.
-    // when thcActive is true. Switching on plasmaPinLow alone was a bug: the
-    // relays transferred Z to the THC during the pierce, before the THC's own
-    // safety gate had opened, leaving the Z axis in limbo.
-    if (thcActive) {
-        digitalWrite(SWITCH1, LOW);
-        digitalWrite(SWITCH2, LOW);
-    } else {
-        digitalWrite(SWITCH1, HIGH);
-        digitalWrite(SWITCH2, HIGH);
-    }
-}
-
-void THCController::controlMotor(unsigned long currentTime) {
-    (void)currentTime;
-    if (antiDiveActive) {
-        // Motion is driven by runMotor() against the moveTo() target set in
-        // updateAntiDive() at activation. The PID is paused for the duration
-        // of the dive — once the lift completes, the stepper sits at the new
-        // position until deactivation restores PID control.
+    if (!thcActive) {
+        if (zOwnership != ZOwnership::CNC) {
+            stopMotor();
+            digitalWrite(SWITCH1, HIGH);
+            digitalWrite(SWITCH2, HIGH);
+            zOwnership = ZOwnership::CNC;
+            zRelayTransitionTimeUs = micros();
+        }
         return;
     }
-    if (thcActive) {
-        normalTHCControl();
-    } else {
-        stepper.setSpeed(0);
+
+    // Allow contacts to settle after either transition before accepting a
+    // new request or emitting a step through the THC path.
+    if (zOwnership == ZOwnership::THC) {
+        return;
+    }
+    const uint32_t nowUs = micros();
+    if (nowUs - zRelayTransitionTimeUs < Z_RELAY_SETTLE_MS * 1000u) {
+        return;
+    }
+    if (zOwnership == ZOwnership::CNC) {
+        digitalWrite(SWITCH1, LOW);
+        digitalWrite(SWITCH2, LOW);
+        zOwnership = ZOwnership::Settling;
+        zRelayTransitionTimeUs = micros();
+    } else if (zOwnership == ZOwnership::Settling) {
+        zOwnership = ZOwnership::THC;
     }
 }
 
-void THCController::normalTHCControl() {
-    pid.compute();
+void THCController::stopMotor() {
+    stepper.setCurrentPosition(stepper.currentPosition());
+}
 
-    double error = Setpoint - Input;
-
-    if (abs(error) > STEPPER_DEADZONE) {
-        // setSpeed() persists between ticks: runMotor() pumps runSpeed() at
-        // full loop rate so the motor can actually track the commanded speed.
-        stepper.setSpeed(Output);
-    } else {
-        Output = 0.0;
-        stepper.setSpeed(0);
+void THCController::normalTHCControl(uint32_t sampleTimeUs) {
+    const double error = Setpoint - Input;
+    const uint32_t elapsedUs = sampleTimeUs - lastPidSampleTimeUs;
+    if (pidHasSample && elapsedUs == 0) {
+        return;
     }
+
+    double derivative = 0.0;
+    if (pidHasSample && elapsedUs <= PID_MAX_SAMPLE_GAP_US) {
+        const double seconds = elapsedUs / 1000000.0;
+        derivative = -Kd * (Input - lastPidInput) / seconds;
+        pidIntegral += Ki * ((error + lastPidError) / 2.0) * seconds;
+    } else {
+        pidIntegral = 0.0;
+    }
+    pidHasSample = true;
+    lastPidSampleTimeUs = sampleTimeUs;
+    lastPidInput = Input;
+    lastPidError = error;
+
+    const double proportionalAndDerivative = Kp * error + derivative;
+    const double integralMin = constrain(PID_OUTPUT_MIN - proportionalAndDerivative, PID_OUTPUT_MIN, 0.0);
+    const double integralMax = constrain(PID_OUTPUT_MAX - proportionalAndDerivative, 0.0, PID_OUTPUT_MAX);
+    pidIntegral = Ki == 0.0 ? 0.0 : constrain(pidIntegral, PID_WINDUP_MIN, PID_WINDUP_MAX);
+    pidIntegral = constrain(pidIntegral, integralMin, integralMax);
+    Output = abs(error) > STEPPER_DEADZONE ?
+             constrain(proportionalAndDerivative + pidIntegral, PID_OUTPUT_MIN, PID_OUTPUT_MAX) : 0.0;
+    stepper.setSpeed(Output);
+}
+
+void THCController::resetPid() {
+    pidHasSample = false;
+    pidIntegral = 0.0;
+    Output = 0.0;
 }
 
 void THCController::setSetpoint(float value) {
@@ -528,27 +587,27 @@ void THCController::setSetpoint(float value) {
 void THCController::setKp(double value) {
     if (value >= 0 && value <= KP_MAX) {
         Kp = value;
-        pid.setCoefficients(Kp, Ki, Kd);
     }
 }
 
 void THCController::setKi(double value) {
     if (value >= 0 && value <= KI_MAX) {
         Ki = value;
-        pid.setCoefficients(Kp, Ki, Kd);
     }
 }
 
 void THCController::setKd(double value) {
     if (value >= 0 && value <= KD_MAX) {
         Kd = value;
-        pid.setCoefficients(Kp, Ki, Kd);
     }
 }
 
 void THCController::setCorrectionFactor(float value) {
-    if (value >= CORRECTION_FACTOR_MIN && value <= CORRECTION_FACTOR_MAX) {
+    if (value >= CORRECTION_FACTOR_MIN && value <= CORRECTION_FACTOR_MAX &&
+        value != voltageCorrectionFactor) {
         voltageCorrectionFactor = value;
+        slowVoltage = slowLp * value;
+        resetPid();
     }
 }
 
@@ -557,6 +616,8 @@ AntiDiveEvent THCController::getAntiDiveEvent() const {
     event.active = antiDiveActive;
     event.startTime = antiDiveStartTime;
     event.justActivated = justAntiDiveActivated;
+    event.endReason = antiDiveEndReason;
+    event.endTime = antiDiveEndTime;
     return event;
 }
 
@@ -565,7 +626,7 @@ void THCController::clearAntiDiveJustActivated() {
 }
 
 void THCController::reset() {
-    pid.reset();
-    stepper.setSpeed(0);
+    resetPid();
+    stopMotor();
     antiDivePending = false;
 }

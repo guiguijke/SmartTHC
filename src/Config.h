@@ -9,6 +9,8 @@
 
 #include <Arduino.h>
 
+constexpr char FIRMWARE_VERSION[] = "2.7.0";
+
 // ============================================================================
 // PINS - Arduino Uno R4 Minima
 // ============================================================================
@@ -169,12 +171,14 @@ const float CUT_SPEED_HYSTERESIS_RATIO = 0.1f;
 
 // PID timing
 const unsigned long PID_INTERVAL_US = 1000;         // us - 1kHz
+const uint32_t PID_MAX_SAMPLE_GAP_US = 10000;        // Restart I/D history after a control interruption
+const uint32_t Z_RELAY_SETTLE_MS = 20;               // Minimum time for either relay transition
 
 // ============================================================================
 // ANTI-DIVE PARAMETERS
 // ============================================================================
 
-const unsigned long MAX_ANTI_DIVE_DURATION = 1000;  // ms - max total duration
+const unsigned long MAX_ANTI_DIVE_DURATION = 1000;  // ms - stop lift travel and hold after timeout
 
 // Anti-dive activation threshold. Relative to the voltage setpoint so the
 // gate scales naturally with plasma cutters that run at higher arc voltages
@@ -182,6 +186,8 @@ const unsigned long MAX_ANTI_DIVE_DURATION = 1000;  // ms - max total duration
 const float ANTI_DIVE_THRESHOLD_RATIO = 0.05f;      // 5 % of setpoint
 const float ANTI_DIVE_THRESHOLD_MIN   = 5.0f;       // absolute minimum (V)
 const float RETURN_THRESHOLD = 3.0f;                // V - deactivation threshold
+const uint32_t ANTI_DIVE_RETURN_CONFIRM_MS = 30;     // Require a sustained voltage return
+const uint32_t ANTI_DIVE_ARC_OFF_CONFIRM_MS = 300;   // Discard the latch after a confirmed arc end
 
 // Temporal confirmation: ignore short pierce/kerf spikes. 30 ms was too short
 // for the energetic pierce transient of a 45 A plasma.
@@ -218,6 +224,8 @@ const unsigned long ANTI_DIVE_BLINK_INTERVAL = 250;     // ms - blink interval
 // ============================================================================
 
 const float ARC_THRESHOLD = 10.0f;                  // V - arc detection
+const int VOLTAGE_ADC_BITS = 14;
+const int VOLTAGE_ADC_MAX = (1 << VOLTAGE_ADC_BITS) - 1;
 const float SPEED_CORRECTION = 1.0f;
 const unsigned long MIN_STEPS = 20;
 
@@ -255,8 +263,8 @@ const double KD_MAX = 100.0;
 // degrades, oscillation, or torch dive. Raising them without retuning Kp can
 // produce overshoot and chatter.
 //
-// Defaults (5000 / 5000) target: NEMA17 1.8°/step, ~400 pulses/rev (1/8 µstep),
-// 8 mm-pitch leadscrew → 50 steps/mm Z. If your Z drive matches that envelope,
+// A direct 1.8° motor at half step and 8 mm lead uses 50 pulses/mm.
+// The same motor at 1/8 step uses 200 pulses/mm. If your Z drive matches the envelope,
 // LEAVE THESE ALONE. If you override via build flags, plan a full PID re-tune
 // session immediately afterwards — there is no shortcut.
 //
@@ -294,6 +302,7 @@ const int N_SLOW = 200;                             // Slow average
 #define LCD_I2C_ADDRESS 0x27
 #define LCD_COLUMNS 16
 #define LCD_ROWS 2
+const unsigned long LCD_RECOVERY_HOLD_MS = 2000;
 
 // Custom characters
 #define CHAR_ARROW_RIGHT  0   // → drawn after "Act"/"Tgt" when THC is active

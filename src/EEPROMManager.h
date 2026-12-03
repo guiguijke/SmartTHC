@@ -40,8 +40,8 @@ public:
     // Initialization - loads parameters or initializes with defaults
     void begin();
 
-    // Full load/save
-    void loadParameters(THCParameters& params);
+    // Load the current settings, including any pending changes.
+    void loadParameters(THCParameters& params) const;
     void saveParameters(const THCParameters& params);
 
     // Individual saves (deferred)
@@ -69,33 +69,12 @@ public:
     static bool validateKd(double value);
 
 private:
-    // Pending save values
-    float pendingSetpoint;
-    float pendingCorrectionFactor;
-    float pendingCutSpeed;
-    float pendingThresholdRatio;
-    double pendingKp;
-    double pendingKi;
-    double pendingKd;
-
-    // Deferred save flags
-    bool saveSetpointFlag;
-    bool saveCorrectionFactorFlag;
-    bool saveCutSpeedFlag;
-    bool saveThresholdRatioFlag;
-    bool saveKpFlag;
-    bool saveKiFlag;
-    bool saveKdFlag;
-
-    unsigned long lastEEPROMWrite;
-
-    void writeFloat(int address, float value);
-    float readFloat(int address);
-    void writeDouble(int address, double value);
-    double readDouble(int address);
-
-    bool isEEPROMInitialized();
-    void markEEPROMInitialized();
+    THCParameters pending;
+    float pendingCutSpeedMm;
+    bool dirty;
+    uint32_t generation;
+    int currentSlot;
+    unsigned long lastWriteAttempt;
 };
 
 #endif // EEPROM_MANAGER_H

@@ -16,7 +16,7 @@ enum ButtonState {
     BTN_IDLE,           // Nothing happening
     BTN_PRESSED,        // Press detected, awaiting confirmation
     BTN_HELD,           // Press confirmed
-    BTN_RELEASED        // Release detected, click validated
+    BTN_RELEASED        // Release detected, waiting for debounce
 };
 
 class EncoderManager {
@@ -34,6 +34,7 @@ public:
 
     // Click detection (clean falling edge)
     bool isButtonClicked();
+    bool takeLongPress();
 
 private:
     // Encoder state
@@ -48,6 +49,9 @@ private:
     unsigned long buttonStateTime;
     unsigned long lastClickTime;
     bool clickPending;
+    bool longPressPending = false;
+    bool suppressClick = false;
+    unsigned long pressStartTime = 0;
 
     // Rotation detection
     bool rotationActive;

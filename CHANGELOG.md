@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [2.7.0] - 2026-12-03
+
+- LCD traffic now advances one I²C phase per loop. An error invalidates the displayed image and starts bus and LCD recovery. A periodic resynchronization also restores a display that lost its contents while the backpack continued acknowledging writes. A two-second encoder press or `LCD_RESET` requests immediate recovery. `STATUS` exposes separate error and maintenance counters.
+- Z steps stop when authorization is withdrawn. Relay acquisition waits for contact settling. An interrupted lift discards its acceleration history before the next lift. A sustained high arc voltage keeps Z in hold even through a temporary loss of authorization.
+- The PID calculates I and D from the measured interval between samples. Full-scale ADC input and watchdog initialization failure inhibit Z. A speed threshold of zero still requires measured X/Y motion. Recheck PID gains and actual Z travel on the bench before cutting.
+- Serial reception and transmission are bounded per loop. The status log reports peak loop intervals and PID sample gaps. The calibration page fits both voltage readings and applies the edited factor after the cut.
+- Settings use alternating CRC-checked data-flash blocks. A reset supersedes pending writes. The first upgrade from the untagged legacy layout restores a nonzero cut speed to the current build's default. Re-enter the machine's speed. Subsequent unit changes convert the saved physical speed.
+- Added host regression suites and a combined firmware test with the LCD clock held low and serial input incomplete during motion.
+
 ## [2.6.2] - 2026-07-31
 
 This release adds the **live Z-height readout** on the main LCD screen that Russ asked for, and ships the three bugs that feature introduced along the way fully fixed. It supersedes the intermediate v2.6.0 / v2.6.1 tags, which never left the bench.

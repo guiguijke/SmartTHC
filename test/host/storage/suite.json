@@ -1,0 +1,5 @@
+{
+  "sources": ["test/host/storage/test.cpp", "src/EEPROMManager.cpp"],
+  "includes": ["test/host/peripheral_support", "src"],
+  "defines": ["USE_IMPERIAL=0"]
+}

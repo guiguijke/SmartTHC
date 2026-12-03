@@ -1,0 +1,4 @@
+{
+  "sources": ["test/host/lcd/test.cpp", "src/DisplayManager.cpp", "src/LcdI2cBus.cpp"],
+  "includes": ["test/host/lcd", "src"]
+}

@@ -1,11 +1,17 @@
+Run the host regression suites from the repository root:
 
-This directory is intended for PlatformIO Test Runner and project tests.
+    pio run -e uno_r4_minima
+    python test/run_host.py
 
-Unit Testing is a software testing method by which individual units of
-source code, sets of one or more MCU program modules together with associated
-control data, usage procedures, and operating procedures, are tested to
-determine whether they are fit for use. Unit testing finds problems early
-in the development cycle.
+The build installs the AccelStepper source used by the control and integrated
+firmware tests. A C++17 compiler (GCC, Clang or MSVC) and Python 3 are required.
+Set CXX to a compiler executable to override detection. To run individual
+suites, pass their directory names, for example:
 
-More information about PlatformIO Unit Testing:
-- https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
+    python test/run_host.py lcd firmware
+
+The host suites simulate GPIO, ADC, flash, USB and time. The firmware suite
+runs setup() and loop() with a failed display bus during a simulated cut.
+See the README bench procedure for checking hardware timing and Z polarity.
+
+"main copy.cpp" is a historical firmware snapshot.

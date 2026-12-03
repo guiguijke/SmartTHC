@@ -13,9 +13,13 @@
  */
 
 #include "SerialCommand.h"
+#include "DisplayManager.h"
 #include "EEPROMManager.h"
 #include "THCController.h"
 #include "SpeedMonitor.h"
+
+#include <ctype.h>
+#include <string.h>
 
 SerialCommand::SerialCommand()
     : debugEnabled(false)
@@ -26,12 +30,10 @@ SerialCommand::SerialCommand()
     , lastStabilized(false)
     , lastThcActive(false)
     , lastAntiDiveActive(false)
+    , lastAntiDiveHolding(false)
     , lastThcSig(false)
     , lastMotionGate(false)
     , lastReStab(false)
-    , antiDiveStartMs(0)
-    , antiDiveStartFast(0.0f)
-    , antiDiveStartSlow(0.0f)
     , firstStatusLine(true)
     , cumulativeAntiDiveLift(0)
 {
@@ -41,26 +43,110 @@ void SerialCommand::begin(long baudRate) {
     Serial.begin(baudRate);
 }
 
-void SerialCommand::update(EEPROMManager* eeprom, THCController* thc, SpeedMonitor* speed) {
-    if (Serial.available() > 0) {
-        String command = Serial.readStringUntil('\n');
-        command.trim();
-        processCommand(command, eeprom, thc, speed);
+size_t SerialCommand::Output::write(uint8_t byte) {
+    if (lineLength < LINE_SIZE) {
+        line[lineLength++] = byte;
+    } else {
+        lineTooLong = true;
+    }
+
+    if (byte == '\n') {
+        if (!lineTooLong && lineLength <= BUFFER_SIZE - count) {
+            const size_t tail = (head + count) % BUFFER_SIZE;
+            const size_t first = min(lineLength, BUFFER_SIZE - tail);
+            memcpy(buffer + tail, line, first);
+            memcpy(buffer, line + first, lineLength - first);
+            count += lineLength;
+            ++queued;
+        } else {
+            ++dropped;
+        }
+        lineLength = 0;
+        lineTooLong = false;
+    }
+    return 1;
+}
+
+void SerialCommand::Output::discardIfIncomplete(Checkpoint start) {
+    if (dropped != start.droppedLines) {
+        count = start.bytes;
+        dropped += queued - start.queuedLines;
+        queued = start.queuedLines;
     }
 }
 
-void SerialCommand::processCommand(String& command, EEPROMManager* eeprom,
-                                   THCController* thc, SpeedMonitor* speed) {
-    // Silently ignore empty input (bare Enter) so users can probe the link
-    // without triggering an error. trim() already strips trailing \r so
-    // CRLF terminals work alongside LF-only ones.
-    if (command.length() == 0) return;
+void SerialCommand::Output::send() {
+    const int available = Serial.availableForWrite();
+    if (!count || available <= 0) return;
 
-    // Match commands case-insensitively — typing `help` or `Help` should work
-    // just as well as `HELP`.
-    command.toUpperCase();
+    // The USB core can block inside write() if its FIFO is full. This is the
+    // sole runtime writer and we send at most the reported free space.
+    constexpr size_t MAX_TX_BYTES_PER_LOOP = 64;
+    const size_t size = min(min(static_cast<size_t>(available), MAX_TX_BYTES_PER_LOOP),
+                            min(count, BUFFER_SIZE - head));
+    const size_t sent = Serial.write(buffer + head, size);
+    head = (head + sent) % BUFFER_SIZE;
+    count -= sent;
+}
 
-    if (command == "RESET_EEPROM") {
+void SerialCommand::logMessage(const char* message) {
+    output.println(message);
+}
+
+void SerialCommand::update(EEPROMManager* eeprom, THCController* thc, SpeedMonitor* speed,
+                           DisplayManager* display, float& tempCorrectionFactor) {
+    output.send();
+
+    constexpr size_t MAX_RX_BYTES_PER_LOOP = 32;
+    for (size_t i = 0; i < MAX_RX_BYTES_PER_LOOP && Serial.available() > 0; ++i) {
+        const int byte = Serial.read();
+        if (byte < 0) break;
+
+        if (byte == '\n') {
+            if (commandTooLong) {
+                output.println("command too long");
+            } else {
+                commandBuffer[commandLength] = '\0';
+                processCommand(commandBuffer, eeprom, thc, speed, display, tempCorrectionFactor);
+            }
+            commandLength = 0;
+            commandTooLong = false;
+            break;
+        }
+
+        if (byte == '\0' || commandLength >= COMMAND_SIZE - 1) {
+            commandTooLong = true;
+        } else if (!commandTooLong) {
+            commandBuffer[commandLength++] = static_cast<char>(byte);
+        }
+    }
+}
+
+void SerialCommand::processCommand(char* command, EEPROMManager* eeprom,
+                                   THCController* thc, SpeedMonitor* speed,
+                                   DisplayManager* display, float& tempCorrectionFactor) {
+    while (isspace(static_cast<unsigned char>(*command))) ++command;
+    if (!*command) return;
+    char* end = command + strlen(command);
+    while (isspace(static_cast<unsigned char>(end[-1]))) --end;
+    *end = '\0';
+    for (char* ch = command; *ch; ++ch) {
+        *ch = static_cast<char>(toupper(static_cast<unsigned char>(*ch)));
+    }
+
+    if (strcmp(command, "RESET_EEPROM") == 0) {
+        if (!thc->isWatchdogReady()) {
+            output.println("EEPROM reset rejected: watchdog unavailable");
+            return;
+        }
+        if (!thc->isAdcVoltageValid()) {
+            output.println("EEPROM reset rejected: ADC unavailable; retry when voltage is valid");
+            return;
+        }
+        if (!thc->isIdleForSettings()) {
+            output.println("EEPROM reset rejected: arc or THC active; retry after the cut");
+            return;
+        }
         eeprom->resetToDefaults();
 
         // Reload parameters
@@ -69,69 +155,59 @@ void SerialCommand::processCommand(String& command, EEPROMManager* eeprom,
 
         thc->setSetpoint(params.setpoint);
         thc->setCorrectionFactor(params.correctionFactor);
+        tempCorrectionFactor = params.correctionFactor;
         speed->setCutSpeed(params.cutSpeed);
         speed->setThresholdRatio(params.thresholdRatio);
         thc->setKp(params.kp);
         thc->setKi(params.ki);
         thc->setKd(params.kd);
 
-        Serial.println("EEPROM reset via serial command");
+        output.println("Defaults applied; EEPROM save pending");
     }
-    else if (command == "STATUS") {
-        printStatus(thc, speed);
+    else if (strcmp(command, "STATUS") == 0) {
+        printStatus(thc, speed, display);
     }
-    else if (command == "DEBUG") {
+    else if (strcmp(command, "DEBUG") == 0) {
         debugEnabled = !debugEnabled;
-        Serial.print("Debug logging: ");
-        Serial.println(debugEnabled ? "ON" : "OFF");
+        output.print("Debug logging: ");
+        output.println(debugEnabled ? "ON" : "OFF");
         if (debugEnabled) {
             // Force a header + initial snapshot on next status tick.
             firstStatusLine = true;
             lastLogTime = 0;
         }
     }
-    else if (command == "HELP") {
-        Serial.println("Commands: RESET_EEPROM, STATUS, DEBUG, HELP");
-        Serial.println("Log format: 'st=' = periodic snapshot, 'EV:' = state transition");
+    else if (strcmp(command, "LCD_RESET") == 0) {
+        display->requestResync();
+        output.println("LCD resync requested");
+    }
+    else if (strcmp(command, "HELP") == 0) {
+        output.println("Commands: RESET_EEPROM, STATUS, DEBUG, LCD_RESET, HELP");
+        output.println("Log format: 'st=' = periodic snapshot, 'EV:' = state transition");
     }
     else {
-        Serial.print("unknown command: ");
-        Serial.print(command);
-        Serial.println(" — type HELP");
+        output.print("unknown command: ");
+        output.print(command);
+        output.println(" — type HELP");
     }
 }
 
 const char* SerialCommand::currentStateLabel(THCController* thc, SpeedMonitor* speed) {
-    // Mirror the gating chain from THCController::updateTHCState so the state
-    // label answers the question "why isn't THC running right now?".
+    if (!thc->isWatchdogReady())      return "WDT_FAULT";
+    if (!thc->isAdcVoltageValid())    return "ADC_INVALID";
     if (!thc->isPlasmaActive())       return "PLASMA_OFF";
     if (!thc->isPlasmaStabilized())   return "WAIT_STAB";
     if (!thc->isTHCOff())             return "THC_SIG_OFF";
     if (!thc->isEnableLow())          return "ENABLE_OFF";
     if (!thc->isArcDetected())        return "ARC_LOST";
     if (!thc->isThcOnReStabilized())  return "WAIT_RESTAB";
-    if (!thc->isCutMotionGateReady()) return "WAIT_MOTION";
     if (!speed->isSpeedOK())          return "WAIT_SPEED";
-    if (!thc->isSlowFilterConverged())return "WAIT_SLOW_FILTER";
+    if (!thc->isCutMotionGateReady()) return "WAIT_MOTION";
+    if (thc->isTHCActive() && !thc->isZOwnershipReady()) return "WAIT_RELAY";
+    if (thc->isAntiDiveHolding())     return "ANTI_DIVE_HOLD";
     if (thc->isAntiDiveActive())      return "ANTI_DIVE";
     if (thc->isTHCActive())           return "THC_ACTIVE";
     return "ARMED";
-}
-
-const char* SerialCommand::thcInactiveReason(THCController* thc, SpeedMonitor* speed) {
-    // Same chain as currentStateLabel but worded as a reason string for
-    // transition events ("THC inactive because X").
-    if (!thc->isTHCOff())             return "THC_SIG_LOW";
-    if (!thc->isEnableLow())          return "ENABLE_HIGH";
-    if (!thc->isPlasmaActive())       return "PLASMA_OFF";
-    if (!thc->isPlasmaStabilized())   return "STAB_WAIT";
-    if (!thc->isArcDetected())        return "ARC_LOST";
-    if (!speed->isSpeedOK())          return "SPEED_LOW";
-    if (thc->isAntiDiveActive())      return "ANTI_DIVE";
-    if (!thc->isSlowFilterConverged())return "SLOW_FILTER_WAIT";
-    if (!thc->isThcOnReStabilized())  return "RESTAB_WAIT";
-    if (!thc->isCutMotionGateReady()) return "MOTION_GATE_WAIT";
-    return "UNKNOWN";
 }
 
 void SerialCommand::detectEvents(unsigned long currentTime, THCController* thc, SpeedMonitor* speed) {
@@ -139,88 +215,94 @@ void SerialCommand::detectEvents(unsigned long currentTime, THCController* thc, 
     const bool arc       = thc->isArcDetected();
     const bool stab      = thc->isPlasmaStabilized();
     const bool thcSig    = thc->isTHCOff();
-    const bool thcActive = thc->isTHCActive();
+    const bool thcActive = thc->isZOwnershipReady();
     const bool adActive  = thc->isAntiDiveActive();
+    const bool adHolding = thc->isAntiDiveHolding();
     const bool motion    = thc->isCutMotionGateReady();
     const bool reStab    = thc->isThcOnReStabilized();
 
     if (plasmaOn != lastPlasmaOn) {
-        Serial.print("EV: t="); Serial.print(currentTime);
-        Serial.println(plasmaOn ? " plasma ON" : " plasma OFF");
+        if (plasmaOn) cumulativeAntiDiveLift = 0;
+        output.print("EV: t="); output.print(currentTime);
+        output.println(plasmaOn ? " plasma ON" : " plasma OFF");
     }
     if (arc != lastArcDetected) {
-        Serial.print("EV: t="); Serial.print(currentTime);
-        Serial.print(arc ? " arc detected (v=" : " arc lost (v=");
-        Serial.print(thc->getFastVoltage(), 1);
-        Serial.println("V)");
+        output.print("EV: t="); output.print(currentTime);
+        output.print(arc ? " arc detected (v=" : " arc lost (v=");
+        output.print(thc->getFastVoltage(), 1);
+        output.println("V)");
     }
     if (stab != lastStabilized) {
         if (stab) {
-            Serial.print("EV: t="); Serial.print(currentTime);
-            Serial.print(" plasma stabilized (v=");
-            Serial.print(thc->getFastVoltage(), 1);
-            Serial.println("V)");
+            output.print("EV: t="); output.print(currentTime);
+            output.print(" plasma stabilized (v=");
+            output.print(thc->getFastVoltage(), 1);
+            output.println("V)");
         }
     }
     if (thcSig != lastThcSig) {
-        Serial.print("EV: t="); Serial.print(currentTime);
-        Serial.println(thcSig ? " THC_SIG asserted" : " THC_SIG released");
+        output.print("EV: t="); output.print(currentTime);
+        output.println(thcSig ? " THC_SIG asserted" : " THC_SIG released");
     }
     if (motion != lastMotionGate) {
-        Serial.print("EV: t="); Serial.print(currentTime);
-        Serial.println(motion ? " motion gate READY" : " motion gate lost");
+        output.print("EV: t="); output.print(currentTime);
+        output.println(motion ? " motion gate READY" : " motion gate lost");
     }
     if (reStab != lastReStab) {
-        Serial.print("EV: t="); Serial.print(currentTime);
-        Serial.println(reStab ? " THC re-stab delay DONE" : " THC re-stab delay ARMED");
+        output.print("EV: t="); output.print(currentTime);
+        output.println(reStab ? " THC re-stab delay DONE" : " THC re-stab delay ARMED");
     }
     if (thcActive != lastThcActive) {
-        Serial.print("EV: t="); Serial.print(currentTime);
+        output.print("EV: t="); output.print(currentTime);
         if (thcActive) {
-            // Start of a new cut — reset the per-cut anti-dive lift counter
-            // so cumulativeAntiDiveLift tracks lifts within this cut only.
-            cumulativeAntiDiveLift = 0;
-            Serial.print(" THC active (v=");
-            Serial.print(thc->getFastVoltage(), 1);
-            Serial.print(" tgt=");
-            Serial.print(thc->getSetpoint(), 1);
-            Serial.println(")");
+            output.print(" THC active (v=");
+            output.print(thc->getFastVoltage(), 1);
+            output.print(" tgt=");
+            output.print(thc->getSetpoint(), 1);
+            output.println(")");
         } else {
-            Serial.print(" THC inactive reason=");
-            Serial.println(thcInactiveReason(thc, speed));
+            output.print(" THC inactive reason=");
+            output.println(currentStateLabel(thc, speed));
         }
     }
-    if (adActive != lastAntiDiveActive) {
-        Serial.print("EV: t="); Serial.print(currentTime);
+    if (adActive != lastAntiDiveActive && !adHolding) {
+        output.print("EV: t="); output.print(currentTime);
         if (adActive) {
-            antiDiveStartMs   = currentTime;
-            antiDiveStartFast = thc->getFastVoltage();
-            antiDiveStartSlow = thc->getSlowVoltage();
+            const float fast = thc->getFastVoltage();
+            const float slow = thc->getSlowVoltage();
             cumulativeAntiDiveLift += ANTI_DIVE_LIFT_STEPS;  // one lift commanded
-            Serial.print(" anti-dive TRIGGERED fast=");
-            Serial.print(antiDiveStartFast, 1);
-            Serial.print(" slow=");
-            Serial.print(antiDiveStartSlow, 1);
-            Serial.print(" drop=+");
-            Serial.print(antiDiveStartFast - antiDiveStartSlow, 1);
-            Serial.print("V pos=");
-            Serial.print(thc->getMotorPosition());
-            Serial.print(" cum_lift=");
-            Serial.println(cumulativeAntiDiveLift);
+            output.print(" anti-dive TRIGGERED fast=");
+            output.print(fast, 1);
+            output.print(" slow=");
+            output.print(slow, 1);
+            output.print(" drop=+");
+            output.print(fast - slow, 1);
+            output.print("V pos=");
+            output.print(thc->getMotorPosition());
+            output.print(" cum_lift=");
+            output.println(cumulativeAntiDiveLift);
         } else {
-            unsigned long dur = currentTime - antiDiveStartMs;
-            const char* reason = (dur >= MAX_ANTI_DIVE_DURATION) ? "timeout" : "return";
-            Serial.print(" anti-dive RELEASED duration=");
-            Serial.print(dur);
-            Serial.print("ms reason=");
-            Serial.print(reason);
-            Serial.print(" fast=");
-            Serial.print(thc->getFastVoltage(), 1);
-            Serial.print("V pos=");
-            Serial.print(thc->getMotorPosition());
-            Serial.print(" cum_lift=");
-            Serial.println(cumulativeAntiDiveLift);
+            const AntiDiveEvent event = thc->getAntiDiveEvent();
+            const unsigned long dur = event.endTime - event.startTime;
+            const char* reason = "unknown";
+            if (event.endReason == AntiDiveEndReason::VoltageReturned) reason = "return";
+            if (event.endReason == AntiDiveEndReason::Disarmed) reason = "disarmed";
+            output.print(" anti-dive RELEASED duration=");
+            output.print(dur);
+            output.print("ms reason=");
+            output.print(reason);
+            output.print(" fast=");
+            output.print(thc->getFastVoltage(), 1);
+            output.print("V pos=");
+            output.print(thc->getMotorPosition());
+            output.print(" cum_lift=");
+            output.println(cumulativeAntiDiveLift);
         }
+    }
+    if (adHolding && !lastAntiDiveHolding) {
+        output.print("EV: t="); output.print(currentTime);
+        output.println(lastAntiDiveActive ? " anti-dive HOLD reason=lift_timeout"
+                                          : " anti-dive HOLD reason=waiting_for_voltage_return");
     }
 
     lastPlasmaOn       = plasmaOn;
@@ -229,36 +311,37 @@ void SerialCommand::detectEvents(unsigned long currentTime, THCController* thc, 
     lastThcSig         = thcSig;
     lastThcActive      = thcActive;
     lastAntiDiveActive = adActive;
+    lastAntiDiveHolding = adHolding;
     lastMotionGate     = motion;
     lastReStab         = reStab;
 }
 
 void SerialCommand::printStatusLine(unsigned long currentTime, THCController* thc, SpeedMonitor* speed) {
     if (firstStatusLine) {
-        Serial.println("# legend: t=ms st=state v=fast/slow tgt=setpoint out=pid_steps_s spd=mm_or_in_per_min z=Z_steps ad=anti_dive");
+        output.println("# legend: t=ms st=state v=fast/slow tgt=setpoint out=pid_steps_s spd=mm_or_in_per_min z=Z_steps ad=anti_dive");
         firstStatusLine = false;
     }
 
-    Serial.print("t="); Serial.print(currentTime);
-    Serial.print(" st="); Serial.print(currentStateLabel(thc, speed));
-    Serial.print(" v="); Serial.print(thc->getFastVoltage(), 1);
-    Serial.print('/');   Serial.print(thc->getSlowVoltage(), 1);
-    Serial.print(" tgt="); Serial.print(thc->getSetpoint(), 1);
-    Serial.print(" out=");
+    output.print("t="); output.print(currentTime);
+    output.print(" st="); output.print(currentStateLabel(thc, speed));
+    output.print(" v="); output.print(thc->getFastVoltage(), 1);
+    output.print('/');   output.print(thc->getSlowVoltage(), 1);
+    output.print(" tgt="); output.print(thc->getSetpoint(), 1);
+    output.print(" out=");
     const double out = thc->getPidOutput();
-    if (out >= 0) Serial.print('+');
-    Serial.print(out, 0);
-    Serial.print(" spd="); Serial.print(speed->getFilteredSpeed(), 0);
-    Serial.print(" z=");
+    if (out >= 0) output.print('+');
+    output.print(out, 0);
+    output.print(" spd="); output.print(speed->getFilteredSpeed(), 0);
+    output.print(" z=");
     long zpos = thc->getMotorPosition();
-    if (zpos >= 0) Serial.print('+');
-    Serial.print(zpos);
-    Serial.print(" ad=");
+    if (zpos >= 0) output.print('+');
+    output.print(zpos);
+    output.print(" ad=");
     if (thc->isAntiDiveActive()) {
-        Serial.print("ACTIVE cum_lift=");
-        Serial.println(cumulativeAntiDiveLift);
+        output.print(thc->isAntiDiveHolding() ? "HOLD cum_lift=" : "ACTIVE cum_lift=");
+        output.println(cumulativeAntiDiveLift);
     } else {
-        Serial.println("off");
+        output.println("off");
     }
 }
 
@@ -269,12 +352,17 @@ void SerialCommand::logStatus(unsigned long currentTime, THCController* thc, Spe
         // When debug is off, still refresh the snapshot without printing so
         // re-enabling debug doesn't emit stale transitions as if they just
         // happened.
+        if (!lastPlasmaOn && thc->isPlasmaActive()) cumulativeAntiDiveLift = 0;
+        if (!lastAntiDiveActive && thc->isAntiDiveActive() && !thc->isAntiDiveHolding()) {
+            cumulativeAntiDiveLift += ANTI_DIVE_LIFT_STEPS;
+        }
         lastPlasmaOn       = thc->isPlasmaActive();
         lastArcDetected    = thc->isArcDetected();
         lastStabilized     = thc->isPlasmaStabilized();
         lastThcSig         = thc->isTHCOff();
-        lastThcActive      = thc->isTHCActive();
+        lastThcActive      = thc->isZOwnershipReady();
         lastAntiDiveActive = thc->isAntiDiveActive();
+        lastAntiDiveHolding = thc->isAntiDiveHolding();
         lastMotionGate     = thc->isCutMotionGateReady();
         lastReStab         = thc->isThcOnReStabilized();
         return;
@@ -290,27 +378,48 @@ void SerialCommand::logStatus(unsigned long currentTime, THCController* thc, Spe
     printStatusLine(currentTime, thc, speed);
 }
 
-void SerialCommand::logLoopStats(unsigned long currentTime, unsigned long avgTime, float frequency) {
+void SerialCommand::logLoopStats(unsigned long currentTime, unsigned long avgTime,
+                                 unsigned long maxLoopTime, unsigned long maxPidGap) {
     if (debugEnabled && currentTime - lastLoopLogTime >= LOOP_LOG_INTERVAL) {
-        Serial.print("# loop avg="); Serial.print(avgTime);
-        Serial.print("us freq="); Serial.print(frequency, 0);
-        Serial.println("Hz");
+        output.print("# loop avg="); output.print(avgTime);
+        output.print("us freq="); output.print(avgTime ? 1000000.0 / avgTime : 0.0, 0);
+        output.print("Hz avg_us="); output.print(avgTime);
+        output.print(" max_us="); output.print(maxLoopTime);
+        output.print(" max_pid_gap_us="); output.print(maxPidGap);
+        output.print(" dropped_lines="); output.println(output.droppedLines());
         lastLoopLogTime = currentTime;
     }
 }
 
-void SerialCommand::printStatus(THCController* thc, SpeedMonitor* speed) {
-    Serial.println("=== SmartTHC Status ===");
-    Serial.print("state="); Serial.println(currentStateLabel(thc, speed));
-    Serial.print("setpoint="); Serial.println(thc->getSetpoint(), 1);
-    Serial.print("fast_v="); Serial.println(thc->getFastVoltage(), 1);
-    Serial.print("slow_v="); Serial.println(thc->getSlowVoltage(), 1);
-    Serial.print("pid_out="); Serial.println(thc->getPidOutput(), 0);
-    Serial.print("speed="); Serial.println(speed->getFilteredSpeed(), 0);
-    Serial.print("z_pos="); Serial.println(thc->getMotorPosition());
-    Serial.print("thc_active="); Serial.println(thc->isTHCActive() ? "yes" : "no");
-    Serial.print("anti_dive="); Serial.println(thc->isAntiDiveActive() ? "yes" : "no");
-    if (!thc->isTHCActive()) {
-        Serial.print("thc_inactive_reason="); Serial.println(thcInactiveReason(thc, speed));
+void SerialCommand::printStatus(THCController* thc, SpeedMonitor* speed, DisplayManager* display) {
+    // Nothing sends from the queue while building the response. Restore the
+    // previous tail if the whole snapshot does not fit.
+    const auto start = output.checkpoint();
+    output.println("=== SmartTHC Status ===");
+    output.print("firmware_version="); output.println(FIRMWARE_VERSION);
+    output.print("state="); output.println(currentStateLabel(thc, speed));
+    output.print("setpoint="); output.println(thc->getSetpoint(), 1);
+    output.print("fast_v="); output.println(thc->getFastVoltage(), 1);
+    output.print("slow_v="); output.println(thc->getSlowVoltage(), 1);
+    output.print("pid_out="); output.println(thc->getPidOutput(), 0);
+    output.print("speed="); output.println(speed->getFilteredSpeed(), 0);
+    output.print("z_pos="); output.println(thc->getMotorPosition());
+    output.print("thc_active="); output.println(thc->isZOwnershipReady() ? "yes" : "no");
+    output.print("anti_dive="); output.println(thc->isAntiDiveHolding() ? "hold" : thc->isAntiDiveActive() ? "yes" : "no");
+    output.print("anti_dive_return_required="); output.println(thc->isAntiDiveReturnRequired() ? "yes" : "no");
+    output.print("adc_valid="); output.println(thc->isAdcVoltageValid() ? "yes" : "no");
+    output.print("watchdog_ready="); output.println(thc->isWatchdogReady() ? "yes" : "no");
+    output.print("z_owned="); output.println(thc->isZOwnershipReady() ? "yes" : "no");
+    output.print("slow_filter_ready="); output.println(thc->isSlowFilterConverged() ? "yes" : "no");
+    const LcdDiagnostics lcd = display->getDiagnostics();
+    output.print("lcd_ready="); output.println(lcd.ready ? "yes" : "no");
+    output.print("lcd_nacks="); output.println(lcd.nacks);
+    output.print("lcd_timeouts="); output.println(lcd.timeouts);
+    output.print("lcd_resyncs="); output.println(lcd.resyncs);
+    output.print("lcd_periodic_refreshes="); output.println(lcd.periodicRefreshes);
+    output.print("serial_dropped_lines="); output.println(output.droppedLines());
+    if (!thc->isZOwnershipReady()) {
+        output.print("thc_inactive_reason="); output.println(currentStateLabel(thc, speed));
     }
+    output.discardIfIncomplete(start);
 }

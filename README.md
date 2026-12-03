@@ -14,18 +14,18 @@ Licensed under the [GNU General Public License v3 (GPL v3)](#license).
 
 ## Features
 
-- **PID-based height control** running every `PID_INTERVAL_US` (1000 µs, 1 kHz) for responsive torch adjustment
-- **Explicit anti-dive Z lift** — when plasma voltage spikes (typically over a void or a previously cut piece), the firmware commands a fast, parameterizable Z retract (`ANTI_DIVE_LIFT_MM`, default 3 mm) on an aggressive speed/accel envelope (~120 ms for 3 mm) so the torch clears the work before re-entering metal. Prevents the classic "dive into the cut piece" crash.
+- **PID height control** targets a 1 ms sample interval (`PID_INTERVAL_US`, 1 kHz) and calculates I and D from the elapsed time between measurements.
+- **Anti-dive Z lift** retracts by up to `ANTI_DIVE_LIFT_MM` (default 3 mm) on a sustained voltage rise. If the voltage stays high after the lift times out, Z holds. A gate closure immediately relinquishes Z. Reacquiring it over the same void resumes the hold without issuing another lift.
 - **THC_OFF re-stabilization** (300 ms delay) — prevents torch dive on small oblong holes
 - **Motion-gated THC activation** — THC starts only after confirmed XY cut motion, with a configurable post-motion delay to avoid pierce-phase triggering
 - **Plasma-gated voltage filter** — the anti-dive slow reference is frozen and re-seeded on plasma transitions, keeping it clean through extinction transients and arc-over-void events
 - **Configurable Z polarity** — `Z_DIR_INVERT` build flag flips the DIR output at the pin level so the firmware's "positive = up" contract holds regardless of driver wiring (affects both PID and lift in one shot)
 - **Watchdog Timer (WDT)** — auto-reboot on EMI-induced hangs in plasma environment (5.5 s timeout with a 3 s boot DFU window so flashing isn't blocked; robust against the common Uno R4 FSP-enum pitfall)
-- **8-screen LCD menu** with rotary encoder navigation (setpoint, PID tuning, speed, correction factor)
+- **8-screen LCD menu** with rotary encoder navigation, cooperative I²C transfers, automatic recovery from bus errors and a serial command for LCD resynchronization
 - **Real-time monitoring** — arc voltage, torch speed, and system status on 16x2 LCD
 - **Dual voltage filtering.** PID input, every `PID_INTERVAL_US` (1 kHz): a 15-sample rolling window (`FAST_AVERAGE_SIZE`) with the 2 lowest and 2 highest samples discarded (`FAST_AVERAGE_TRIM`); the other 11 are averaged, then smoothed by an EMA (`INPUT_ALPHA` = 0.95, `y = INPUT_ALPHA * x + (1 - INPUT_ALPHA) * y_prev`). Anti-dive reference: a 10-sample rolling average (`SLOW_AVERAGE_SIZE`) copied into a 200-sample buffer (`N_SLOW`) every `SLOW_SAMPLE_INTERVAL_MS` (10 ms, 100 Hz), then an EMA (`ALPHA_SLOW` = 0.8).
 - **Speed monitoring** via X/Y step pulse interrupts with threshold-based activation
-- **Persistent EEPROM storage** with deferred writes (1 s batching) to minimize flash wear
+- **Persistent settings** use two separately erasable records with checksums. Writes are deferred until the arc is off. Cut speed is stored in mm/min in both builds.
 - **Metric / Imperial support** (compile-time configurable)
 - **Structured serial logging** at 115200 baud — compact `key=value` status lines plus edge-triggered event lines on every state transition, designed to be grep/awk friendly and directly plottable
 - **Case-insensitive serial commands** with explicit "unknown command" feedback — `help`, `Help`, `HELP` all work; typos echo back with a usage hint instead of silently dropping
@@ -52,7 +52,7 @@ Modular design — each subsystem is a separate class, orchestrated by `main.cpp
 - **KY-040 rotary encoder** for menu navigation
 - **Plasma arc voltage input** via voltage divider on A0
 - **X/Y step signals** from CNC controller (interrupt pins 2, 3)
-- **THC control signals**: plasma arc OK (pin 12), THC enable (pin 10), THC off (pin 11)
+- **THC inputs** on D10 (enable when LOW) and D11 (permit when HIGH). D12 provides an optional active-LOW arc contact when built with `ARC_OK_PIN=1`.
 
 ## Installation
 
@@ -66,13 +66,13 @@ Modular design — each subsystem is a separate class, orchestrated by `main.cpp
 3. **Build and upload**:
    ```bash
    # Build (metric units, default)
-   pio build -e uno_r4_minima
+   pio run -e uno_r4_minima
 
    # Build with imperial units
-   pio build -e uno_r4_minima_imperial
+   pio run -e uno_r4_minima_imperial
 
    # Upload to board
-   pio upload -e uno_r4_minima
+   pio run -e uno_r4_minima -t upload
 
    # Serial monitor (baud/echo/EOL are pre-configured in platformio.ini)
    pio device monitor
@@ -90,10 +90,11 @@ All firmware constants are centralized in `src/Config.h`. Hardware-dependent val
 |---|---|---|
 | `STEPS_PER_MM_X` | 200.0 | X axis steps/mm (matches your CNC controller) |
 | `STEPS_PER_MM_Y` | 200.0 | Y axis steps/mm |
-| `STEPS_PER_MM_Z` | 50.0 | Z axis steps/mm (defaults to NEMA17 1.8° / 8 mm leadscrew / 1/8 µstep) |
+| `STEPS_PER_MM_Z` | 50.0 | Direct 1.8° motor, half-stepping and 8 mm lead. The same drive at 1/8 step requires 200 steps/mm. Verify against measured travel. |
 | `ANTI_DIVE_LIFT_MM` | 3.0 | Emergency Z retract height (mm) when anti-dive triggers |
 | `Z_DIR_INVERT` | 0 | Set to `1` if your Z stepper turns the wrong way on bench test — fixes PID and lift polarity together |
-| `DEFAULT_VOLTAGEDIVIDER` | 50.0 | Plasma voltage attenuation ratio: `V_plasma / V_at_ADC` (e.g. a 50:1 divider feeding 0–5 V into A0 → `50.0`). Calibrate to your own analog front-end — this is hardware-specific, not a universal default. |
+| `DEFAULT_VOLTAGEDIVIDER` | 81.7 | Ratio of arc voltage to voltage at A0. Match the physical divider and keep the ADC input within the board's rated range. |
+| `ARC_OK_PIN` | 0 | Derive arc presence from calibrated voltage above 50 V. Set to 1 to use the active-LOW contact on D12. A full-scale ADC reading inhibits both modes. |
 | `USE_IMPERIAL` | 0 | Switch to imperial units (IPM, inches) at compile time |
 
 Three additional motor-envelope flags (`STEPPER_MAX_SPEED`, `STEPPER_ACCELERATION`, `MAX_CUT_SPEED`) are available in `platformio.ini` but **commented out by default** and gated behind a hard warning. They are tightly coupled to the PID gains — changing them invalidates your tuning. See the "DANGER ZONE" block in `platformio.ini` for details.
@@ -106,7 +107,7 @@ Three additional motor-envelope flags (`STEPPER_MAX_SPEED`, `STEPPER_ACCELERATIO
 | `STABILIZATION_DELAY` | 750 ms | Plasma stabilization before PID activates |
 | `THC_ON_RESTAB_DELAY` | 300 ms | Re-stabilization after THC_OFF → THC_ON |
 | `CUT_MOTION_CONFIRM_DELAY` | 200 ms | Continuous XY motion validation before cut is considered started |
-| `THC_AFTER_CUT_START_DELAY` | 500 ms | Additional fixed delay after confirmed cut start before THC can activate |
+| `THC_AFTER_CUT_START_DELAY` | 500 ms | Minimum elapsed motion time from the first qualifying speed window before THC can activate |
 | `CUT_SPEED_HYSTERESIS_RATIO` | 0.1 | Speed threshold hysteresis ratio to avoid ON/OFF chatter |
 | `DEFAULT_SETPOINT` | 110 V | Target arc voltage |
 | `DEFAULT_KP / KI / KD` | 30 / 7.5 / 2.0 | PID coefficients (encoder-tunable up to `KP_MAX=1500`, `KI_MAX=50`, `KD_MAX=100`) |
@@ -116,7 +117,9 @@ Three additional motor-envelope flags (`STEPPER_MAX_SPEED`, `STEPPER_ACCELERATIO
 | `N_SLOW` / `ALPHA_SLOW` | 200 / 0.8 | Anti-dive reference length and slow EMA |
 | `ANTI_DIVE_THRESHOLD_MIN` / `ANTI_DIVE_THRESHOLD_RATIO` | 5 V / 5 % | Activation when fast voltage exceeds the slow reference by `max(5 V, 5 % of setpoint)`, held for `ANTI_DIVE_CONFIRM_MS` (100 ms) |
 | `RETURN_THRESHOLD` | 3 V | Anti-dive release when fast voltage is at or below the slow voltage captured at activation, plus 3 V |
-| `MAX_ANTI_DIVE_DURATION` | 1000 ms | Upper bound on anti-dive duration (force-deactivate even if voltage hasn't recovered) |
+| `MAX_ANTI_DIVE_DURATION` | 1000 ms | Maximum time allowed for lift motion. A persistent voltage rise keeps PID descent inhibited. |
+| `ANTI_DIVE_RETURN_CONFIRM_MS` / `ANTI_DIVE_ARC_OFF_CONFIRM_MS` | 30 ms / 300 ms | Clear the descent inhibit after a sustained return below the captured voltage limit or a confirmed end of the cut. In voltage-only mode a saturated ADC cannot establish that the arc is off. |
+| `Z_RELAY_SETTLE_MS` | 20 ms | Z relay settling allowance. Verify contact timing on the installed relay module. |
 | `ANTI_DIVE_LIFT_SPEED / _ACCEL` | 5000 / 20000 | Emergency lift motion envelope (faster than PID) |
 | `STEPPER_DEADZONE` | 1 V | PID dead zone |
 
@@ -126,11 +129,12 @@ Three additional motor-envelope flags (`STEPPER_MAX_SPEED`, `STEPPER_ACCELERATIO
 
 The anti-dive lift trusts that positive Z steps move the torch **up**. Before any cut on real material, verify this on the bench:
 
-1. Power the controller. Wire `ENABLE` (pin 10) to GND, `THC_OFF` (pin 11) to +5 V (or driven HIGH by your CNC controller), `ARC_OK` (pin 12) HIGH. Feed `STEP_X` / `STEP_Y` from a function generator at ≥ 1 kHz so the speed gate clears (1 kHz at `STEPS_PER_MM_X = 40` ≈ 1500 mm/min — adjust to your own steps/mm).
-2. Drive the plasma voltage input (50:1 attenuated) from a bench PSU. Send `STATUS` over serial — you should see `state=THC_ACTIVE` once all gates clear.
-3. Set voltage **below setpoint** (e.g. 90 V vs 110 V). Z should drive **up**.
-4. Set voltage **above setpoint** (e.g. 130 V). Z should drive **down**.
-5. Jump voltage sharply (110 V → 130 V) to trigger anti-dive. Z should **lift by `ANTI_DIVE_LIFT_MM`** at the emergency speed.
+1. Disconnect the plasma source. Use low-voltage simulated inputs. Enable with D10 LOW and permit THC with D11 HIGH. The default build derives arc presence from A0. For a build with `ARC_OK_PIN=1`, also assert D12 LOW.
+2. With the default divisor (81.7) and correction factor (1.00), feed A0 about 1.35 V relative to board ground to simulate 110 V. Start with X/Y motion stopped. Confirm the THC leaves Z with the CNC, including when the speed threshold is set to zero.
+3. Feed D2 with 5 kHz of X step pulses. At the default 200 steps/mm this represents 1500 mm/min, above the default enable threshold of 1040 mm/min. Send `STATUS` and wait for `THC_ACTIVE`. Verify low voltage commands upward correction and high voltage commands downward correction. The PID now uses measured elapsed time. Revalidate saved gains and the response to a small input change before permitting larger corrections.
+4. After 2 s of continuous THC activation at the setpoint, raise the simulated voltage from 110 V to 130 V and hold it. Verify the first lift step is upward and compare measured travel with `ANTI_DIVE_LIFT_MM`. After the 1 s lift deadline, verify `ANTI_DIVE_HOLD` and no descending STEP train. Bring voltage back to the original reference to release.
+5. Repeat and deassert D11 during the lift. Observe D6 (STEP), D9/D13 (relay commands) and the driver-side signals. Confirm no further THC steps after the firmware sees the inhibit and that the contacts have settled before the first step on reacquisition. Repeat with D10 disabled.
+6. Run a simulated cut with the LCD unavailable. Check the STEP train and monitor the peak loop and PID intervals with `DEBUG`. Restore the LCD connection and verify the full image returns. If the panel loses its contents while the backpack continues to acknowledge writes, the one-minute periodic resynchronization restores the page. A two-second encoder-button hold or `LCD_RESET` requests immediate recovery. A short press continues to change screens.
 
 If any direction is wrong, set `-D Z_DIR_INVERT=1` in `platformio.ini`, rebuild, re-flash. Both PID and lift will correct in one shot.
 
@@ -158,18 +162,31 @@ Serial output is gated by the `DEBUG` command (toggle). Two kinds of lines are e
   EV: t=180908 anti-dive TRIGGERED fast=128.5 slow=118.2 drop=+10.3V
   ```
 
-State labels mirror the THC gating chain, so the current label is also the answer to "why isn't THC running right now":
-`PLASMA_OFF`, `WAIT_STAB`, `THC_SIG_OFF`, `ENABLE_OFF`, `ARC_LOST`,
-`WAIT_RESTAB`, `WAIT_MOTION`, `WAIT_SPEED`, `ANTI_DIVE`, `THC_ACTIVE`, `ARMED`.
+Use `STATUS` for the inhibit reason. `WDT_FAULT` and `ADC_INVALID` inhibit Z. `WAIT_RELAY` covers the interval between a grant request and settled ownership. `ANTI_DIVE_HOLD` indicates that the lift deadline elapsed while voltage was still high. In debug mode, loop statistics include `max_us` and `max_pid_gap_us` over each ten-second window.
 
-Available serial commands: `DEBUG` (toggle logging), `STATUS` (instant snapshot), `RESET_EEPROM`, `HELP`. Commands are **case-insensitive** — `help`, `Help`, `HELP` all work — and any unrecognized input echoes back `unknown command: <x> — type HELP` so you never have to wonder whether the link is alive.
+Send commands terminated by LF or CRLF. Commands are case-insensitive.
+
+| Command | Action |
+|---|---|
+| `STATUS` | Read a snapshot including LCD readiness, NACKs, timeouts, Z ownership and whether anti-dive still requires a voltage return. |
+| `DEBUG` | Toggle periodic and event logs. Output is buffered and complete lines can be dropped if the host stops reading. |
+| `LCD_RESET` | Resynchronize the LCD and repaint the current screen in the background. |
+| `RESET_EEPROM` | Reset all seven settings when idle with a working watchdog, a valid ADC reading and the arc off. During a cut or a fault, the command returns a refusal and keeps the settings. |
+| `HELP` | List commands. |
+
+### Settings on upgrade
+
+The v2.5.2-and-later legacy EEPROM format (marker 0xAB at address 40) has no unit marker for cut speed. Boards still on the overlapping v2.5.1-or-earlier layout start from firmware defaults. On first upgrade, a nonzero legacy speed takes the default for the current build. Zero remains zero. Re-enter the actual cutting speed before the bench test. Valid setpoint, voltage correction, threshold ratio and PID gains are migrated. Subsequent metric/imperial changes convert the stored speed through mm/min. Keep the controller powered after ending the cut to allow the deferred save.
+
+The calibration screen shows the uncorrected voltage (`B`) and a live preview with the edited factor (`A`). Leaving the screen queues the factor until the arc is off, the ADC is valid and the anti-dive latch has cleared. The current cut continues with its original calibration.
+
+### Regression tests
+
+Build `uno_r4_minima` first so PlatformIO installs AccelStepper. Run `python test/run_host.py` from the repository root with a C++17 host compiler (GCC, Clang or MSVC). The suites use simulated inputs, clocks, LCD bus and flash. Board-level timing, relay contacts, electromagnetic interference and motor travel require the bench procedure above.
 
 ## Dependencies
 
-Managed automatically by PlatformIO:
-- [LiquidCrystal_I2C](https://github.com/johnrickman/LiquidCrystal_I2C) ^1.1.4
-- [AccelStepper](https://www.airspayce.com/mikem/arduino/AccelStepper/) ^1.64
-- [ArduPID](https://github.com/PowerBroker2/ArduPID) ^0.2.1
+PlatformIO installs [AccelStepper](https://www.airspayce.com/mikem/arduino/AccelStepper/). The Uno R4 Arduino core provides GPIO, EEPROM emulation, USB serial and WDT.
 
 ## Premium Documentation
 

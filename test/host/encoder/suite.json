@@ -1,0 +1,5 @@
+{
+  "sources": ["test/host/encoder/test.cpp", "src/EncoderManager.cpp"],
+  "includes": ["test/host/control", "src"],
+  "defines": ["USE_IMPERIAL=0"]
+}

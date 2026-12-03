@@ -9,8 +9,8 @@
 // Static member definitions
 volatile uint16_t SpeedMonitor::stepCountX = 0;
 volatile uint16_t SpeedMonitor::stepCountY = 0;
-volatile unsigned long SpeedMonitor::lastStepXTime = 0;
-volatile unsigned long SpeedMonitor::lastStepYTime = 0;
+volatile uint32_t SpeedMonitor::lastStepXTime = 0;
+volatile uint32_t SpeedMonitor::lastStepYTime = 0;
 
 SpeedMonitor::SpeedMonitor()
     : cutSpeed(DEFAULT_CUT_SPEED)
@@ -19,6 +19,7 @@ SpeedMonitor::SpeedMonitor()
     , filteredSpeed(0.0f)
     , speedState(false)
     , cutMotionDetected(false)
+    , cutMotionReady(false)
     , motionPending(false)
     , motionPendingStartTime(0)
     , cutMotionStartTime(0)
@@ -42,7 +43,7 @@ void SpeedMonitor::begin() {
     attachInterrupt(digitalPinToInterrupt(STEP_Y_PIN), onStepY, FALLING);
 }
 
-void SpeedMonitor::update(unsigned long currentTime) {
+void SpeedMonitor::update(uint32_t currentTime) {
     // Calculate speed at regular intervals
     if (currentTime - lastSpeedTime >= SPEED_INTERVAL) {
         calculateSpeed(currentTime);
@@ -63,7 +64,7 @@ void SpeedMonitor::setThresholdRatio(float ratio) {
     thresholdSpeed = cutSpeed * thresholdRatio;
 }
 
-void SpeedMonitor::calculateSpeed(unsigned long currentTime) {
+void SpeedMonitor::calculateSpeed(uint32_t currentTime) {
     // Retrieve and reset counters (critical section)
     noInterrupts();
     uint16_t tempX = stepCountX;
@@ -74,7 +75,7 @@ void SpeedMonitor::calculateSpeed(unsigned long currentTime) {
 
     // Calculate speed
     float torchSpeed = 0.0f;
-    unsigned long deltaTime = currentTime - lastSpeedTime;
+    uint32_t deltaTime = currentTime - lastSpeedTime;
 
     if ((tempX + tempY) >= MIN_STEPS && deltaTime > 0) {
         float distanceX = tempX * DIST_PER_STEP_X;
@@ -107,7 +108,9 @@ void SpeedMonitor::calculateSpeed(unsigned long currentTime) {
 
     // Update speed state
     float thresholdLow = thresholdSpeed * (1.0f - CUT_SPEED_HYSTERESIS_RATIO);
-    if (!speedState && filteredSpeed >= thresholdSpeed) {
+    if (filteredSpeed <= 0.0f) {
+        speedState = false;
+    } else if (!speedState && filteredSpeed >= thresholdSpeed) {
         speedState = true;
     } else if (speedState && filteredSpeed < thresholdLow) {
         speedState = false;
@@ -127,19 +130,23 @@ void SpeedMonitor::calculateSpeed(unsigned long currentTime) {
         motionPending = false;
         motionPendingStartTime = 0;
         cutMotionDetected = false;
+        cutMotionReady = false;
         cutMotionStartTime = 0;
     }
 
     lastSpeedTime = currentTime;
 }
 
-bool SpeedMonitor::hasCutMotionStableSince(unsigned long timestamp) const {
-    return cutMotionDetected && cutMotionStartTime > 0 && cutMotionStartTime <= timestamp;
+bool SpeedMonitor::isCutMotionReady(uint32_t currentTime) {
+    if (cutMotionDetected && currentTime - cutMotionStartTime >= THC_AFTER_CUT_START_DELAY) {
+        cutMotionReady = true;
+    }
+    return cutMotionReady;
 }
 
 // Interrupt handlers
 void SpeedMonitor::onStepX() {
-    unsigned long now = micros();
+    uint32_t now = micros();
     if (now - lastStepXTime > DEBOUNCE_US) {
         stepCountX++;
     }
@@ -147,7 +154,7 @@ void SpeedMonitor::onStepX() {
 }
 
 void SpeedMonitor::onStepY() {
-    unsigned long now = micros();
+    uint32_t now = micros();
     if (now - lastStepYTime > DEBOUNCE_US) {
         stepCountY++;
     }

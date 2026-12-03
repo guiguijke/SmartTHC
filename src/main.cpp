@@ -33,15 +33,20 @@ SerialCommand serialCmd;
 int currentScreen = 0;
 int prevScreen = -1;
 float tempCorrectionFactor = DEFAULT_CORRECTION_FACTOR;
+float pendingCorrectionFactor = DEFAULT_CORRECTION_FACTOR;
+bool correctionPending = false;
 
 // Timing
 unsigned long lastDisplayTime = 0;
 unsigned long lastPidTime = 0;
 
 // Loop stats
-unsigned long loopStartTime;
+unsigned long statsWindowStart = 0;
+unsigned long previousLoopStartUs = 0;
 unsigned long loopExecutionTimeSum = 0;
 unsigned int loopCount = 0;
+unsigned long maxLoopUs = 0;
+unsigned long maxPidGapUs = 0;
 
 // ============================================================================
 // PROTOTYPES
@@ -58,7 +63,7 @@ void setup() {
     // Serial init
     serialCmd.begin(115200);
 
-    Serial.println("SmartTHC - Initializing...");
+    serialCmd.logMessage("SmartTHC - Initializing...");
 
     // EEPROM init
     eeprom.begin();
@@ -96,15 +101,17 @@ void setup() {
     // WDT.begin() on the Uno R4 takes a value in MILLISECONDS (range
     // 1..5592 ms). The WDT_TIMEOUT_* enum values from the FSP header are
     // plain indices starting at 0 — do NOT pass them here.
-    Serial.println("SmartTHC - DFU window 3s before WDT arms...");
+    serialCmd.logMessage("SmartTHC - DFU window 3s before WDT arms...");
     const unsigned long wdtBootDelayStart = millis();
     while (millis() - wdtBootDelayStart < 3000) {
         delay(10);
     }
-    WDT.begin(5500);  // near the library max of 5592 ms
-    Serial.println("SmartTHC - WDT armed (5500 ms)");
-
-    Serial.println("SmartTHC - Ready!");
+    bool watchdogReady = WDT.begin(5500) != 0;
+    thc.setWatchdogReady(watchdogReady);
+    serialCmd.logMessage(watchdogReady ? "SmartTHC - WDT armed; ready"
+                                       : "SmartTHC - WDT failed; Z inhibited");
+    statsWindowStart = millis();
+    previousLoopStartUs = lastPidTime = micros();
 }
 
 // ============================================================================
@@ -113,13 +120,21 @@ void setup() {
 
 void loop() {
     WDT.refresh();
-    loopStartTime = micros();
+    unsigned long loopStartUs = micros();
+    unsigned long loopIntervalUs = loopStartUs - previousLoopStartUs;
+    previousLoopStartUs = loopStartUs;
+    loopExecutionTimeSum += loopIntervalUs;
+    if (loopIntervalUs > maxLoopUs) maxLoopUs = loopIntervalUs;
+    loopCount++;
     unsigned long currentTime = millis();
 
     // ------------------------------------------------------------------------
     // 1. Encoder update (rotation + button)
     // ------------------------------------------------------------------------
     encoder.update();
+    if (encoder.takeLongPress()) {
+        display.requestResync();
+    }
 
     // ------------------------------------------------------------------------
     // 2. Button handling (screen change)
@@ -130,15 +145,13 @@ void loop() {
 
         // Enter/exit temporary correction screen
         if (currentScreen == 2 && prevScreen != 2) {
-            tempCorrectionFactor = thc.getCorrectionFactor();
-            Serial.println("Entering temporary voltage_correction_factor adjustment mode");
+            tempCorrectionFactor = correctionPending ? pendingCorrectionFactor : thc.getCorrectionFactor();
+            serialCmd.logMessage("Entering temporary voltage_correction_factor adjustment mode");
         }
         if (prevScreen == 2 && currentScreen != 2) {
-            if (abs(tempCorrectionFactor - thc.getCorrectionFactor()) > 0.001f) {
-                thc.setCorrectionFactor(tempCorrectionFactor);
-                eeprom.scheduleSaveCorrectionFactor(tempCorrectionFactor);
-                Serial.println("Exiting adjustment mode: voltage_correction_factor saved");
-            }
+            pendingCorrectionFactor = tempCorrectionFactor;
+            correctionPending = abs(pendingCorrectionFactor - thc.getCorrectionFactor()) > 0.001f;
+            if (correctionPending) serialCmd.logMessage("Voltage calibration queued until arc off");
         }
     }
 
@@ -160,7 +173,9 @@ void loop() {
     // ------------------------------------------------------------------------
     // Run at 1kHz
     unsigned long currentMicros = micros();
-    if (currentMicros - lastPidTime >= PID_INTERVAL_US) {
+    unsigned long pidGapUs = currentMicros - lastPidTime;
+    if (pidGapUs >= PID_INTERVAL_US) {
+        if (pidGapUs > maxPidGapUs) maxPidGapUs = pidGapUs;
         thc.update(currentTime);
         lastPidTime = currentMicros;
 
@@ -170,6 +185,7 @@ void loop() {
 
     // Run motor as often as possible
     thc.runMotor();
+    display.service(micros());
 
     // ------------------------------------------------------------------------
     // 6. LCD display update
@@ -183,29 +199,34 @@ void loop() {
     // ------------------------------------------------------------------------
     // 7. Serial command processing and logging
     // ------------------------------------------------------------------------
-    serialCmd.update(&eeprom, &thc, &speedMonitor);
+    const bool settingsIdle = thc.isIdleForSettings();
+    if (settingsIdle && correctionPending) {
+        thc.setCorrectionFactor(pendingCorrectionFactor);
+        eeprom.scheduleSaveCorrectionFactor(pendingCorrectionFactor);
+        correctionPending = false;
+        serialCmd.logMessage("Voltage calibration applied");
+    }
+    serialCmd.update(&eeprom, &thc, &speedMonitor, &display, tempCorrectionFactor);
     serialCmd.logStatus(currentTime, &thc, &speedMonitor);
 
     // ------------------------------------------------------------------------
     // 8. Deferred EEPROM saves
     // ------------------------------------------------------------------------
-    eeprom.update();
+    if (settingsIdle) {
+        eeprom.update();
+    }
 
     // ------------------------------------------------------------------------
     // 9. Execution stats
     // ------------------------------------------------------------------------
-    unsigned long loopEndTime = micros();
-    unsigned long loopExecutionTime = loopEndTime - loopStartTime;
-    loopExecutionTimeSum += loopExecutionTime;
-    loopCount++;
-
-    // Log stats every 10 seconds
-    if (currentTime % LOOP_LOG_INTERVAL < DISPLAY_INTERVAL && loopCount > 0) {
+    if (currentTime - statsWindowStart >= LOOP_LOG_INTERVAL) {
         unsigned long avgLoopTime = loopExecutionTimeSum / loopCount;
-        float loopFrequency = 1000000.0f / avgLoopTime;
-        serialCmd.logLoopStats(currentTime, avgLoopTime, loopFrequency);
+        serialCmd.logLoopStats(currentTime, avgLoopTime, maxLoopUs, maxPidGapUs);
+        statsWindowStart = currentTime;
         loopExecutionTimeSum = 0;
         loopCount = 0;
+        maxLoopUs = 0;
+        maxPidGapUs = 0;
     }
 }
 
@@ -270,7 +291,7 @@ void notifyAntiDiveIfNeeded() {
     // Check if anti-dive just activated
     AntiDiveEvent event = thc.getAntiDiveEvent();
     if (event.justActivated) {
-        display.notifyAntiDiveActivated();
+        display.notifyAntiDiveActivated(event.startTime);
         thc.clearAntiDiveJustActivated();
     }
 }

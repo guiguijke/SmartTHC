@@ -33,10 +33,8 @@ License: **GNU General Public License v3 (GPL v3)**. Any modifications or deriva
 - **Language:** C++ (Arduino), compiled as `gnu++17` / `gnu11`
 - **MCU:** Renesas RA4M1 (ARM Cortex-M4 @ 48 MHz, hardware FPU)
 - **External libraries (managed by PlatformIO):**
-  - `marcoschwartz/LiquidCrystal_I2C @ ^1.1.4`
   - `waspinator/AccelStepper @ ^1.64`
-  - `powerbroker2/ArduPID @ ^0.2.1` (pulls in `FireTimer`)
-- **System libraries used:** `EEPROM`, `Wire`, `WDT` (Arduino Uno R4 WDT library)
+- **System libraries used:** `EEPROM`, `WDT` (Arduino Uno R4 WDT library)
 
 ---
 
@@ -61,7 +59,9 @@ License: **GNU General Public License v3 (GPL v3)**. Any modifications or deriva
 │   ├── EEPROMManager.h/cpp # Parameter persistence with deferred writes
 │   └── SerialCommand.h/cpp # Serial CLI, status logging, event stream
 └── test/
-    ├── README              # Generic PlatformIO unit-test README
+    ├── run_host.py         # C++17 host regression runner
+    ├── host/               # Hardware simulations and regression suites
+    ├── README              # Test instructions
     └── main copy.cpp       # Legacy monolithic version (reference snapshot, not a test)
 ```
 
@@ -77,14 +77,14 @@ License: **GNU General Public License v3 (GPL v3)**. Any modifications or deriva
 
 ```bash
 # Default environment — metric units
-pio build -e uno_r4_minima
+pio run -e uno_r4_minima
 
 # Imperial units (IPM)
-pio build -e uno_r4_minima_imperial
+pio run -e uno_r4_minima_imperial
 
 # Raspberry Pi cross-compilation environments (custom toolchain path)
-pio build -e uno_r4_minima_RPi
-pio build -e uno_r4_minima_RPi_imperial
+pio run -e uno_r4_minima_RPi
+pio run -e uno_r4_minima_RPi_imperial
 ```
 
 The default environment is `uno_r4_minima` (see `default_envs` in `platformio.ini`).
@@ -93,7 +93,7 @@ The default environment is `uno_r4_minima` (see `default_envs` in `platformio.in
 
 ```bash
 # Flash the default build to a connected Arduino Uno R4 Minima
-pio upload -e uno_r4_minima
+pio run -e uno_r4_minima -t upload
 ```
 
 The Uno R4 Minima uses a **DFU bootloader**. `setup()` intentionally waits **3 seconds** before arming the watchdog so the host has a stable window to complete the 1200-baud touch + `dfu-util` transfer. See `CHANGELOG.md` and `src/main.cpp` for details.
@@ -117,9 +117,7 @@ Serial settings are already configured in `platformio.ini`:
 
 ### Testing
 
-There is **no configured PlatformIO unit-test suite** at this time. `pio test` will run but there are no test files other than the legacy snapshot in `test/main copy.cpp`.
-
-If you add tests, place them under `test/` following the [PlatformIO Unit Testing](https://docs.platformio.org/en/latest/advanced/unit-testing/index.html) conventions. Keep hardware-dependent code behind native/native-test guards where possible.
+Run `python test/run_host.py` after building the default target to install AccelStepper. See `test/README` for the host environments and the project README for the physical bench procedure.
 
 ---
 
@@ -133,10 +131,10 @@ These are exposed as `-D` build flags so they can be changed without editing sou
 |------|---------|-------------|
 | `STEPS_PER_MM_X` | `200.0` | X-axis steps per mm |
 | `STEPS_PER_MM_Y` | `200.0` | Y-axis steps per mm |
-| `STEPS_PER_MM_Z` | `50.0` | Z-axis steps per mm (default targets NEMA17 1.8° / 1/8 µstep / 8 mm leadscrew) |
+| `STEPS_PER_MM_Z` | `50.0` | Z-axis steps per mm (half-step, 1.8° motor, direct 8 mm lead; 1/8 step requires 200 steps/mm) |
 | `ANTI_DIVE_LIFT_MM` | `3.0` | Emergency Z retract height when anti-dive triggers |
 | `Z_DIR_INVERT` | `0` | Set to `1` to invert the DIR pin if the Z stepper moves the wrong way on bench test |
-| `DEFAULT_VOLTAGEDIVIDER` | `50.0` | Plasma voltage attenuation ratio applied to the ADC reading |
+| `DEFAULT_VOLTAGEDIVIDER` | `81.7` | Plasma voltage attenuation ratio applied to the ADC reading |
 | `USE_IMPERIAL` | `0` | `1` = imperial units (IPM/inches) |
 
 There are also three commented-out, **safety-critical** overrides in `platformio.ini`:
@@ -172,9 +170,9 @@ The firmware is **modular object-oriented C++** orchestrated by `src/main.cpp`.
 5. Update the speed monitor.
 6. Run the THC/PID update at 1 kHz.
 7. Pump the stepper motor (`runMotor()`).
-8. Update the LCD every 250 ms.
+8. Render the desired LCD contents every 250 ms and service one bus phase per loop.
 9. Process serial commands and log status.
-10. Flush deferred EEPROM writes.
+10. Flush deferred EEPROM writes when the voltage measurement is valid and the arc is off.
 11. Track loop execution time and emit stats every 10 s.
 
 ### Modules
@@ -191,11 +189,7 @@ The firmware is **modular object-oriented C++** orchestrated by `src/main.cpp`.
 
 ### THC gating chain
 
-The firmware labels the exact gate preventing THC activation. The chain (in order) is:
-
-`PLASMA_OFF` → `WAIT_STAB` → `THC_SIG_OFF` → `ENABLE_OFF` → `ARC_LOST` → `WAIT_RESTAB` → `WAIT_MOTION` → `WAIT_SPEED` → `ANTI_DIVE` → `THC_ACTIVE` → `ARMED`
-
-A serial state label therefore answers the question: *“Why isn’t THC running right now?”*
+The serial `state` field identifies the first unmet condition or the active control mode. See `SerialCommand::currentStateLabel()` and the bench procedure in `README.md`. `WAIT_RELAY` covers the mechanical settling interval. `ANTI_DIVE_HOLD` signals a held Z after a persistent voltage rise.
 
 ---
 
@@ -221,18 +215,18 @@ Follow the existing style. Do not introduce new conventions without a good reaso
 
 ## Testing instructions
 
-There is no automated test harness today. Verify changes manually:
+Run the host regression suites and verify the target hardware:
 
 1. **Build all relevant environments:**
    ```bash
-   pio build -e uno_r4_minima
-   pio build -e uno_r4_minima_imperial
+   pio run -e uno_r4_minima
+   pio run -e uno_r4_minima_imperial
    ```
 2. **Check compiler warnings.** The project should build cleanly. Resolve warnings rather than suppressing them without cause.
 3. **Hardware-in-the-loop bench test** before any real cut:
-   - Tie `ENABLE` LOW, `THC_OFF` HIGH, `ARC_OK` HIGH.
+   - Tie `ENABLE` LOW and `THC_OFF` HIGH. If `ARC_OK_PIN=1`, assert D12 LOW. The standard build derives arc presence from A0.
    - Feed `STEP_X` / `STEP_Y` with a function generator or pulse source.
-   - Apply a known plasma voltage through a 50:1 divider to `A0`.
+   - Use a low-voltage source on A0 and the configured divider ratio to simulate arc voltage with the plasma disconnected.
    - Send `STATUS` and `DEBUG` over serial; confirm `state=THC_ACTIVE` when all gates clear.
    - Verify Z direction: voltage **below** setpoint → Z moves **up**; voltage **above** setpoint → Z moves **down**.
    - Verify anti-dive: jump voltage high → Z lifts by `ANTI_DIVE_LIFT_MM`.
@@ -246,7 +240,7 @@ Do **not** test on real material until bench polarity has been confirmed. An inv
 
 1. Build the desired environment.
 2. Connect the Uno R4 Minima via USB.
-3. Run `pio upload -e uno_r4_minima`.
+3. Run `pio run -e uno_r4_minima -t upload`.
 4. Open `pio device monitor` to interact with the serial CLI.
 
 ### Serial commands
@@ -257,7 +251,8 @@ Commands are case-insensitive. Unknown commands echo back a hint.
 |---------|-------------|
 | `DEBUG` | Toggle periodic `key=value` status lines and edge-triggered `EV:` events |
 | `STATUS` | Print an immediate `key=value` status snapshot |
-| `RESET_EEPROM` | Restore all tunable parameters to firmware defaults |
+| `LCD_RESET` | Reinitialize the display cooperatively and restore its current contents |
+| `RESET_EEPROM` | Restore tunable parameters to firmware defaults while idle |
 | `HELP` | List commands |
 
 ---
@@ -269,7 +264,7 @@ This firmware controls a **plasma cutting machine** and a **high-current arc**. 
 - **Z polarity is the most dangerous configuration error.** A wrong sign causes the anti-dive lift to become a dive into the cut piece. Always verify on the bench first.
 - **Do not change `STEPPER_MAX_SPEED`, `STEPPER_ACCELERATION`, or `MAX_CUT_SPEED`** without re-tuning PID from scratch. The defaults are coupled to the gains and are intentionally aggressive.
 - **The WDT timeout is 5.5 s** (near the library maximum). A boot delay of 3 s precedes watchdog arming to allow re-flashing.
-- **EEPROM writes are deferred 1 s.** This reduces flash wear but means a power cycle within ~1 s of a parameter change may lose that change.
+- **EEPROM writes are spaced by at least 1 s and deferred through the cut.** Keep power applied after the arc turns off to allow a pending change to persist.
 - **Anti-dive uses an aggressive motion envelope** (`ANTI_DIVE_LIFT_SPEED=5000`, `ANTI_DIVE_LIFT_ACCEL=20000`). The lift height is configurable via `ANTI_DIVE_LIFT_MM`; do not reduce speed/accel without careful testing.
 - All digital inputs related to plasma/THC gating use active levels documented in `Config.h`:
   - `PLASMA_PIN` LOW = arc OK
@@ -295,7 +290,7 @@ When updating `Premium_Documentation/Premium Doc vX.Y.Z.html` to match a new fir
 
 - `Config.h` is the single source of truth for pins, defaults, and limits. When asked to make a value tunable, prefer adding it there or exposing it as a `platformio.ini` build flag.
 - `main.cpp` is thin. Business logic belongs in the appropriate module class.
-- If modifying the THC gating chain, update both `THCController::updateTHCState()` and `SerialCommand::currentStateLabel()` / `thcInactiveReason()` so the serial diagnostics stay accurate.
+- If modifying the THC gating chain, update both `THCController::updateTHCState()` and `SerialCommand::currentStateLabel()` so the serial diagnostics stay accurate.
 - If adding a new serial command, follow the existing case-insensitive pattern and provide feedback for unknown commands.
 - When touching EEPROM, always validate loaded values against the ranges in `Config.h` and use `EEPROMManager::scheduleSave*()` + `update()` for deferred writes.
 - The `.vscode/` files are auto-generated by PlatformIO. Do not hand-edit `c_cpp_properties.json`; update `platformio.ini` instead.

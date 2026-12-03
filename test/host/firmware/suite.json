@@ -1,0 +1,10 @@
+{
+  "sources": [
+    "test/host/firmware/test.cpp", "src/main.cpp", "src/DisplayManager.cpp",
+    "src/LcdI2cBus.cpp", "src/SerialCommand.cpp", "src/EEPROMManager.cpp",
+    "src/EncoderManager.cpp", "src/SpeedMonitor.cpp", "src/THCController.cpp",
+    "@AccelStepper/src/AccelStepper.cpp"
+  ],
+  "includes": ["@AccelStepper/src", "test/host/firmware", "test/host/peripheral_support", "src"],
+  "defines": ["ARDUINO=100", "USE_IMPERIAL=0", "ARC_OK_PIN=0", "DEFAULT_VOLTAGEDIVIDER=81.7"]
+}

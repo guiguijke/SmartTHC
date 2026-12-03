@@ -70,6 +70,12 @@ bool EncoderManager::isButtonClicked() {
     return false;
 }
 
+bool EncoderManager::takeLongPress() {
+    bool pending = longPressPending;
+    longPressPending = false;
+    return pending;
+}
+
 void EncoderManager::readEncoder() {
     int currentCLK = digitalRead(ENCODER_PIN_A);
     int currentDT = digitalRead(ENCODER_PIN_B);
@@ -104,6 +110,8 @@ void EncoderManager::updateButtonState(unsigned long currentTime) {
                 // Falling edge detected
                 buttonState = BTN_PRESSED;
                 buttonStateTime = currentTime;
+                pressStartTime = currentTime;
+                suppressClick = false;
             }
             break;
 
@@ -119,7 +127,12 @@ void EncoderManager::updateButtonState(unsigned long currentTime) {
             break;
 
         case BTN_HELD:
-            // Waiting for release
+            // Count a hold even if the first poll past the deadline sees release.
+            if (!suppressClick && !rotationActive &&
+                currentTime - pressStartTime >= LCD_RECOVERY_HOLD_MS) {
+                longPressPending = true;
+                suppressClick = true;
+            }
             if (!buttonReading) {
                 // Rising edge detected
                 buttonState = BTN_RELEASED;
@@ -138,7 +151,7 @@ void EncoderManager::updateButtonState(unsigned long currentTime) {
                 // Check lockout since last click
                 if (currentTime - lastClickTime >= lockoutTime) {
                     // Ignore click if currently rotating (KY-040 safety)
-                    if (!rotationActive) {
+                    if (!rotationActive && !suppressClick) {
                         clickPending = true;
                         lastClickTime = currentTime;
                     }

@@ -1,349 +1,357 @@
-/**
- * SmartTHC - Display Manager
- *
- * LCD display implementation with blinking Anti-Dive message
- */
-
 #include "DisplayManager.h"
-#include "THCController.h"
 #include "SpeedMonitor.h"
+#include "THCController.h"
+#include <cmath>
+#include <string.h>
 
-// Custom characters
-// → used after "Act"/"Tgt" to show THC engagement / active correction.
-static byte arrowRight[8] = {
-    0b00000,
-    0b00100,
-    0b00110,
-    0b11111,
-    0b11111,
-    0b00110,
-    0b00100,
-    0b00000
+namespace {
+constexpr uint8_t ENABLE_BIT = 0x04;
+constexpr uint8_t BACKLIGHT_BIT = 0x08;
+constexpr uint8_t REGISTER_SELECT_BIT = 0x01;
+constexpr uint8_t SET_DDRAM_ADDRESS = 0x80;
+constexpr uint8_t SECOND_ROW_OFFSET = 0x40;
+constexpr uint32_t POWER_ON_WAIT_US = 50000;
+constexpr uint32_t RETRY_INTERVAL_US = 250000;
+constexpr uint32_t PERIODIC_REFRESH_US = 60000000;
+constexpr uint32_t DECIMAL_SCALE[] = {1, 10, 100, 1000, 10000};
+constexpr double MAX_SCALED_VALUE = 100000000.0; // At most eight digits in any field
+
+enum class TransferType : uint8_t { ExpanderIdle, Nibble, Command, Data };
+enum class InitScope : uint8_t { Both, FullOnly, PeriodicOnly };
+struct InitStep {
+    uint8_t value;
+    TransferType type;
+    uint16_t waitUs;
+    InitScope scope = InitScope::Both;
 };
 
-DisplayManager::DisplayManager()
-    : lcd(LCD_I2C_ADDRESS, LCD_COLUMNS, LCD_ROWS)
-    , lastScreen(-1)
-    , adState(AD_DISPLAY_IDLE)
-    , adStartTime(0)
-    , lastBlinkTime(0)
-    , blinkVisible(true)
-    , lastActualVoltage(-1.0f)
-    , lastSetpoint(-1.0f)
-    , lastSpeed(-1)
-    , lastTgtArrow(false)
-    , lastActArrow(false)
-    , lastZDelta(-999.0f)
-    , lastTempCorrectionFactor(-1.0f)
-    , lastUncorrectedFast(-1.0f)
-    , lastAdjustedVoltage(-1.0f)
-    , forceRedraw(true)  // draw the static frame on the very first update
-{
+constexpr InitStep initSequence[] = {
+    {BACKLIGHT_BIT, TransferType::ExpanderIdle, 2000},
+    {0x30, TransferType::Nibble, 4500, InitScope::FullOnly},
+    {0x30, TransferType::Nibble, 150, InitScope::FullOnly},
+    {0x30, TransferType::Nibble, 150, InitScope::FullOnly},
+    {0x20, TransferType::Nibble, 50, InitScope::FullOnly},
+    // A synchronized LCD decodes 0x83 and 0x82, changing only the cursor
+    // address. If a nibble is pending, the first 0x8 completes it and the
+    // middle pair becomes 0x38 (8-bit mode) unless already in 8-bit mode.
+    // An 8-bit LCD sees the final 0x2 as Function Set to 4-bit mode.
+    {0x80, TransferType::Nibble, 150, InitScope::PeriodicOnly},
+    {0x30, TransferType::Nibble, 150, InitScope::PeriodicOnly},
+    {0x80, TransferType::Nibble, 150, InitScope::PeriodicOnly},
+    {0x20, TransferType::Nibble, 50, InitScope::PeriodicOnly},
+    {0x28, TransferType::Command, 50},   // 4-bit, two lines, 5x8 characters
+    {0x08, TransferType::Command, 50, InitScope::FullOnly},   // Display off
+    {0x01, TransferType::Command, 2000, InitScope::FullOnly}, // Clear display
+    {0x02, TransferType::Command, 2000, InitScope::PeriodicOnly}, // Undo shift, preserve DDRAM
+    {0x06, TransferType::Command, 50},   // Increment cursor, no display shift
+    {0x40 | (CHAR_ARROW_RIGHT << 3), TransferType::Command, 50},
+    {0x00, TransferType::Data, 50},
+    {0x04, TransferType::Data, 50},
+    {0x06, TransferType::Data, 50},
+    {0x1f, TransferType::Data, 50},
+    {0x1f, TransferType::Data, 50},
+    {0x06, TransferType::Data, 50},
+    {0x04, TransferType::Data, 50},
+    {0x00, TransferType::Data, 50},
+    {0x0c, TransferType::Command, 50}    // Display on, cursor and blink off
+};
+constexpr uint8_t INIT_STEPS = sizeof(initSequence) / sizeof(initSequence[0]);
 }
 
 void DisplayManager::begin() {
-    lcd.init();
-    lcd.begin(LCD_COLUMNS, LCD_ROWS);
-    lcd.backlight();
-
-    createCustomCharacters();
+    bus.begin();
+    memset(desired, ' ', sizeof(desired));
+    restart(micros(), POWER_ON_WAIT_US);
 }
 
-void DisplayManager::createCustomCharacters() {
-    lcd.createChar(CHAR_ARROW_RIGHT, arrowRight);
+void DisplayManager::restart(uint32_t now, uint32_t delay, InitMode mode) {
+    phase = Phase::RecoverBus;
+    initMode = mode;
+    diagnostics.ready = false;
+    memset(shown, UNKNOWN_CELL, sizeof(shown));
+    nextAddress = UNKNOWN_CELL;
+    scanIndex = 0;
+    dirty = true;
+    initIndex = 0;
+    waitSince = now;
+    waitDuration = delay;
+}
+
+void DisplayManager::service(uint32_t now) {
+    if (transfersPending) {
+        bus.service(now);
+        const auto result = bus.result();
+        if (result != LcdI2cBus::Result::Pending) {
+            transfersPending = false;
+            completeTransfer(result, now);
+        }
+        return;
+    }
+
+    if (resyncRequested) {
+        resyncRequested = false;
+        restart(now, 0);
+    } else if (phase == Phase::Draw && now - lastInitAt >= PERIODIC_REFRESH_US) {
+        // The backpack can keep acknowledging even if the LCD has lost
+        // 4-bit synchronization. Recover the protocol without erasing DDRAM
+        // or turning the display off on every routine refresh.
+        restart(now, 0, InitMode::Periodic);
+    }
+
+    if (now - waitSince < waitDuration) {
+        return;
+    }
+
+    switch (phase) {
+        case Phase::RecoverBus:
+            bus.recover(now);
+            transfersPending = true;
+            break;
+        case Phase::Initialize:
+            while (initIndex < INIT_STEPS) {
+                const InitScope scope = initSequence[initIndex].scope;
+                if (scope == InitScope::Both ||
+                    (scope == InitScope::FullOnly && initMode == InitMode::Full) ||
+                    (scope == InitScope::PeriodicOnly && initMode == InitMode::Periodic)) {
+                    break;
+                }
+                ++initIndex;
+            }
+            if (initIndex < INIT_STEPS) {
+                const InitStep& step = initSequence[initIndex];
+                if (step.type == TransferType::ExpanderIdle) {
+                    bus.send(LCD_I2C_ADDRESS, &step.value, 1, now);
+                    transfersPending = true;
+                } else {
+                    sendByte(step.value, step.type == TransferType::Data,
+                             step.type == TransferType::Nibble, now);
+                }
+            } else {
+                phase = Phase::Draw;
+                diagnostics.ready = true;
+                lastInitAt = now;
+                if (initMode == InitMode::Periodic) {
+                    ++diagnostics.periodicRefreshes;
+                } else if (initializedOnce) {
+                    ++diagnostics.resyncs;
+                }
+                initializedOnce = true;
+            }
+            break;
+        case Phase::Draw:
+            if (dirty) {
+                drawNextCell(now);
+            }
+            break;
+    }
+}
+
+void DisplayManager::completeTransfer(LcdI2cBus::Result result, uint32_t now) {
+    if (result != LcdI2cBus::Result::Ack) {
+        if (result == LcdI2cBus::Result::Nack) {
+            ++diagnostics.nacks;
+        } else {
+            ++diagnostics.timeouts;
+        }
+        restart(now, RETRY_INTERVAL_US);
+        return;
+    }
+
+    switch (phase) {
+        case Phase::RecoverBus:
+            phase = Phase::Initialize;
+            break;
+        case Phase::Initialize:
+            waitSince = now;
+            waitDuration = initSequence[initIndex++].waitUs;
+            break;
+        case Phase::Draw:
+            if (writeCursor) {
+                nextAddress = writeIndex;
+            } else {
+                shown[writeIndex] = writeValue;
+                scanIndex = (writeIndex + 1) % CELL_COUNT;
+                nextAddress = scanIndex % LCD_COLUMNS != 0 ? scanIndex : UNKNOWN_CELL;
+            }
+            break;
+    }
+}
+
+void DisplayManager::sendByte(uint8_t value, bool data, bool nibbleOnly, uint32_t now) {
+    const uint8_t control = BACKLIGHT_BIT | (data ? REGISTER_SELECT_BIT : 0);
+    const uint8_t high = (value & 0xf0) | control;
+    const uint8_t low = ((value << 4) & 0xf0) | control;
+    // The expander latches each byte as it arrives. Three expander writes set
+    // the nibble while E is low, raise E, then lower E. At standard speed they
+    // also space the enable edges far enough apart for HD44780 commands.
+    const uint8_t packet[] = {high, uint8_t(high | ENABLE_BIT), high,
+                              low,  uint8_t(low | ENABLE_BIT),  low};
+    bus.send(LCD_I2C_ADDRESS, packet, nibbleOnly ? 3 : sizeof(packet), now);
+    transfersPending = true;
+}
+
+void DisplayManager::drawNextCell(uint32_t now) {
+    for (uint8_t offset = 0; offset < CELL_COUNT; ++offset) {
+        const uint8_t index = (scanIndex + offset) % CELL_COUNT;
+        if (shown[index] == desired[index]) {
+            continue;
+        }
+
+        writeIndex = index;
+        writeCursor = nextAddress != index;
+        if (writeCursor) {
+            const uint8_t rowOffset = index < LCD_COLUMNS ? 0 : SECOND_ROW_OFFSET;
+            sendByte(SET_DDRAM_ADDRESS | (rowOffset + index % LCD_COLUMNS), false, false, now);
+        } else {
+            writeValue = desired[index];
+            sendByte(writeValue, true, false, now);
+        }
+        return;
+    }
+    dirty = false;
 }
 
 void DisplayManager::update(unsigned long currentTime, int currentScreen,
                             THCController* thc, SpeedMonitor* speedMonitor,
                             float tempCorrectionFactor) {
-    // Update Anti-Dive message state
-    updateAntiDiveDisplay(currentTime);
-
-    // Screen change
-    if (currentScreen != lastScreen) {
-        lcd.clear();
-        lastScreen = currentScreen;
-        resetCachedValues();
-        forceRedraw = true;  // ensure static labels get drawn even when their cached state already matches the idle defaults
-    }
-
-    // Draw appropriate screen
+    memset(desired, ' ', sizeof(desired));
     switch (currentScreen) {
         case 0:
-            drawScreen0(thc, speedMonitor);
+            drawMain(currentTime, thc, speedMonitor);
             break;
         case 1:
-            drawScreen1(thc);
+            putText(0, 0, "Set V:");
+            putNumber(0, 7, 5, 1, thc->getSetpoint());
+            putText(0, 12, "V");
             break;
-        case 2:
-            drawScreen2(thc, tempCorrectionFactor);
+        case 2: {
+            const float base = thc->getUncorrectedFast();
+            putText(0, 0, "V Corr:");
+            putNumber(0, 8, 4, 2, tempCorrectionFactor);
+            putText(1, 0, "B:");
+            putText(1, 8, "A:");
+            if (thc->isAdcVoltageValid()) {
+                putNumber(1, 2, 5, 1, base);
+                putNumber(1, 10, 5, 1, base * tempCorrectionFactor);
+            } else {
+                putText(1, 2, "-----");
+                putText(1, 10, "-----");
+            }
             break;
+        }
         case 3:
-            drawScreen3(speedMonitor);
+            putText(0, 0, "CutSpd:");
+            putNumber(0, 8, 5, 0, speedMonitor->getCutSpeed());
+            putText(1, 0, "Unit:");
+            putText(1, 6, SPEED_UNIT_LONG);
             break;
         case 4:
-            drawScreen4(speedMonitor);
+            putText(0, 0, "Spd Ths:");
+            putNumber(0, 9, 5, 1, speedMonitor->getThresholdRatio() * 100.0f);
+            putText(0, 14, "%");
             break;
         case 5:
-            drawScreen5(thc);
+            putText(0, 0, "PID Kp:");
+            putNumber(0, 8, 8, 3, thc->getKp());
             break;
         case 6:
-            drawScreen6(thc);
+            putText(0, 0, "PID Ki:");
+            putNumber(0, 8, 8, 4, thc->getKi());
             break;
         case 7:
-            drawScreen7(thc);
+            putText(0, 0, "PID Kd:");
+            putNumber(0, 8, 8, 3, thc->getKd());
             break;
     }
-
-    forceRedraw = false;  // static frame is now on screen; revert to change-gated refresh
+    dirty = true;
 }
 
-void DisplayManager::notifyAntiDiveActivated() {
-    adState = AD_DISPLAY_ACTIVE;
-    adStartTime = millis();
-    blinkVisible = true;
-    lastBlinkTime = adStartTime;
-}
-
-void DisplayManager::updateAntiDiveDisplay(unsigned long currentTime) {
-    switch (adState) {
-        case AD_DISPLAY_IDLE:
-            // Nothing to do
-            break;
-
-        case AD_DISPLAY_ACTIVE:
-            // Check if display time has elapsed
-            if (currentTime - adStartTime >= ANTI_DIVE_DISPLAY_DURATION) {
-                adState = AD_DISPLAY_IDLE;
-                // Force speed zone refresh
-                lastSpeed = -1;
-            } else {
-                // Switch to blink mode
-                adState = AD_DISPLAY_BLINK_ON;
-                lastBlinkTime = currentTime;
-            }
-            break;
-
-        case AD_DISPLAY_BLINK_ON:
-            if (currentTime - lastBlinkTime >= ANTI_DIVE_BLINK_INTERVAL) {
-                adState = AD_DISPLAY_BLINK_OFF;
-                lastBlinkTime = currentTime;
-                blinkVisible = false;
-                // Force refresh
-                lastSpeed = -1;
-            }
-            break;
-
-        case AD_DISPLAY_BLINK_OFF:
-            if (currentTime - lastBlinkTime >= ANTI_DIVE_BLINK_INTERVAL) {
-                // Check if total time has elapsed
-                if (currentTime - adStartTime >= ANTI_DIVE_DISPLAY_DURATION) {
-                    adState = AD_DISPLAY_IDLE;
-                    blinkVisible = true;
-                } else {
-                    adState = AD_DISPLAY_BLINK_ON;
-                    blinkVisible = true;
-                }
-                lastBlinkTime = currentTime;
-                // Force refresh
-                lastSpeed = -1;
-            }
-            break;
+void DisplayManager::drawMain(unsigned long now, THCController* thc, SpeedMonitor* speedMonitor) {
+    putText(0, 0, "Act:     V");
+    if (thc->isTHCActive() && thc->isZOwnershipReady()) {
+        desired[3] = CHAR_ARROW_RIGHT;
     }
-}
-
-void DisplayManager::drawAntiDiveMessage() {
-    lcd.setCursor(12, 0);
-    if (blinkVisible) {
-        lcd.print("ADIV");
+    if (thc->isAdcVoltageValid()) {
+        putNumber(0, 4, 5, 1, thc->getFastVoltage());
     } else {
-        lcd.print("    ");
-    }
-}
-
-void DisplayManager::drawScreen0(THCController* thc, SpeedMonitor* speedMonitor) {
-    // The two label arrows encode two independent signals:
-    //   Tgt→ = manual on/off switch engaged (ENABLE pin LOW). This reflects
-    //          the operator's intent: THC armed at the front panel.
-    //   Act→ = THC regulation active: all gates have cleared and the THC owns
-    //          the Z axis. Shown whenever regulation is engaged, even when the
-    //          PID is holding steady inside its deadzone — the point is to see
-    //          that the loop is in charge, not that the motor is moving.
-    // When idle the separator stays ':'. We use the custom CHAR_ARROW_RIGHT
-    // glyph rather than the HD44780 ROM arrow because the ROM glyph at 0x7E
-    // differs between A00 and A02 character ROMs (left arrow on A00), and I2C
-    // backpacks commonly ship with A00. The custom glyph is ROM-independent.
-    bool thcEngaged = thc->isEnableLow();   // on/off switch      -> Tgt arrow
-    bool thcActive  = thc->isTHCActive();   // regulation active  -> Act arrow
-
-    // --- Line 0: "Act[→|:] XXX.X V SPD" ---
-    if (forceRedraw || thcActive != lastActArrow) {
-        lcd.setCursor(0, 0);
-        lcd.print("Act");
-        lcd.write(thcActive ? CHAR_ARROW_RIGHT : (byte)':');
-        lastActArrow = thcActive;
+        putText(0, 4, "-----");
     }
 
-    float actualVoltage = thc->getFastVoltage();
-    if (forceRedraw || actualVoltage != lastActualVoltage) {
-        lcd.setCursor(4, 0);
-        char vBuf[8];
-        dtostrf(actualVoltage, 5, 1, vBuf);  // Fixed width 5 chars: "  9.4" or "123.4"
-        lcd.print(vBuf);
-        lcd.print("V ");
-        lastActualVoltage = actualVoltage;
+    const bool holding = thc->isAntiDiveHolding();
+    const uint32_t antiDiveElapsed = uint32_t(now) - antiDiveAt;
+    if (holding || antiDiveElapsed >= ANTI_DIVE_DISPLAY_DURATION) {
+        showAntiDive = false;
     }
-
-    // Speed zone or Anti-Dive message
-    if (adState != AD_DISPLAY_IDLE) {
-        drawAntiDiveMessage();
+    if (holding) {
+        putText(0, 12, "HOLD");
+    } else if (showAntiDive) {
+        if ((antiDiveElapsed / ANTI_DIVE_BLINK_INTERVAL) % 2 == 0) {
+            putText(0, 12, "ADIV");
+        }
     } else {
-        // Normal speed display — top-right 4-digit field, clamped to 9999
-        int displayedSpeed = (int)(speedMonitor->getFilteredSpeed());
-        if (displayedSpeed < 0) displayedSpeed = 0;
-        if (displayedSpeed > 9999) displayedSpeed = 9999;
-
-        if (forceRedraw || displayedSpeed != lastSpeed) {
-            lcd.setCursor(12, 0);
-            char buffer[8];
-            snprintf(buffer, sizeof(buffer), "%4d", displayedSpeed);
-            lcd.print(buffer);
-            lastSpeed = displayedSpeed;
-        }
+        const float speed = speedMonitor->getFilteredSpeed();
+        putNumber(0, 12, 4, 0, std::isfinite(speed) ? int(constrain(speed, 0.0f, 9999.0f)) : 0);
     }
 
-    // --- Line 1: "Tgt[→|:] XXX.X V Z[+1.2|----]" ---
-    if (forceRedraw || thcEngaged != lastTgtArrow) {
-        lcd.setCursor(0, 1);
-        lcd.print("Tgt");
-        lcd.write(thcEngaged ? CHAR_ARROW_RIGHT : (byte)':');
-        lastTgtArrow = thcEngaged;
+    putText(1, 0, "Tgt:     V");
+    if (thc->isEnableLow()) {
+        desired[LCD_COLUMNS + 3] = CHAR_ARROW_RIGHT;
     }
-
-    float setpoint = thc->getSetpoint();
-    if (forceRedraw || setpoint != lastSetpoint) {
-        lcd.setCursor(4, 1);
-        char sBuf[8];
-        dtostrf(setpoint, 5, 1, sBuf);  // Fixed width 5 chars
-        lcd.print(sBuf);
-        lcd.print("V");
-        lastSetpoint = setpoint;
-    }
-
-    // Z delta from cut-start height, visible for the whole cut. Gated on
-    // plasmaStabilized (arc on AND stable) — NOT on thcActive — so the readout
-    // stays live through corners (cut-motion-gate flicker), anti-dive lifts,
-    // and THC_OFF toggles. The reference is frozen for the whole cut and
-    // resets between cuts (arc drops). Clamped to +/-9.9 so the 6-char field
-    // never overflows the 16-column line.
-    bool cutActive = thc->isPlasmaStabilized();
-    float zDelta = cutActive ? thc->getZDeltaMm() : 0.0f;
-    bool drawZ = cutActive;
-    bool zChanged = (zDelta != lastZDelta);
-    bool zStateChanged = (drawZ != (lastZDelta > -900.0f));
-
-    if (forceRedraw || zStateChanged || (drawZ && zChanged)) {
-        lcd.setCursor(10, 1);
-        if (drawZ) {
-            if (zDelta > 9.9f) zDelta = 9.9f;
-            if (zDelta < -9.9f) zDelta = -9.9f;
-            char zBuf[8];
-            // " Z" + sign + digit.digit  =>  e.g. " Z+1.2"  (6 chars total)
-            snprintf(zBuf, sizeof(zBuf), " Z%+.1f", (double)zDelta);
-            lcd.print(zBuf);
-            lastZDelta = zDelta;
-        } else {
-            lcd.print(" Z----");
-            lastZDelta = -999.0f;  // sentinel = "idle, no reference"
-        }
+    putNumber(1, 4, 5, 1, thc->getSetpoint());
+    if (thc->isPlasmaStabilized()) {
+        const float delta = constrain(thc->getZDeltaMm(), -9.9f, 9.9f);
+        putText(1, 10, std::signbit(delta) ? " Z-" : " Z+");
+        putNumber(1, 13, 3, 1, std::fabs(delta));
+    } else {
+        putText(1, 10, " Z----");
     }
 }
 
-void DisplayManager::drawScreen1(THCController* thc) {
-    lcd.setCursor(0, 0);
-    lcd.print("Set V:      V");
-    lcd.setCursor(7, 0);
-    lcd.print(thc->getSetpoint(), 1);
-}
-
-void DisplayManager::drawScreen2(THCController* thc, float tempCorrectionFactor) {
-    // Line 0: "V Corr: XX.XX"
-    if (tempCorrectionFactor != lastTempCorrectionFactor) {
-        lcd.setCursor(0, 0);
-        lcd.print("V Corr:     ");
-        lcd.setCursor(8, 0);
-        lcd.print(tempCorrectionFactor, 2);
-        lastTempCorrectionFactor = tempCorrectionFactor;
-    }
-
-    // Line 1: "Base:XXX.X Adj:XXX.X"
-    float uncorrected = thc->getUncorrectedFast();
-    float adjusted = uncorrected * tempCorrectionFactor;
-
-    if (uncorrected != lastUncorrectedFast || adjusted != lastAdjustedVoltage) {
-        lcd.setCursor(0, 1);
-        lcd.print("Base:    Adj:   ");
-        lcd.setCursor(5, 1);
-        lcd.print(uncorrected, 1);
-        lcd.setCursor(13, 1);
-        lcd.print(adjusted, 1);
-        lastUncorrectedFast = uncorrected;
-        lastAdjustedVoltage = adjusted;
+void DisplayManager::putText(uint8_t row, uint8_t column, const char* text) {
+    while (column < LCD_COLUMNS && *text) {
+        desired[row * LCD_COLUMNS + column++] = *text++;
     }
 }
 
-void DisplayManager::drawScreen3(SpeedMonitor* speedMonitor) {
-    lcd.setCursor(0, 0);
-    lcd.print("CutSpd:     ");
-    lcd.setCursor(8, 0);
-    float cutSpeed = speedMonitor->getCutSpeed();
-    if (cutSpeed < 0.0f) cutSpeed = 0.0f;
-    if (cutSpeed > 9999.0f) cutSpeed = 9999.0f;
-    char buffer[8];
-    snprintf(buffer, sizeof(buffer), "%4.0f", cutSpeed);
-    lcd.print(buffer);
+void DisplayManager::putNumber(uint8_t row, uint8_t column, uint8_t width,
+                               uint8_t decimals, double value) {
+    uint8_t* const field = &desired[row * LCD_COLUMNS + column];
+    const double scaled = std::fabs(value) * DECIMAL_SCALE[decimals] + 0.5;
+    if (!(scaled < MAX_SCALED_VALUE)) {
+        memset(field, '-', width);
+        return;
+    }
 
-    lcd.setCursor(0, 1);
-    lcd.print("Unit: ");
-    lcd.print(SPEED_UNIT_LONG);
+    // Scale and round once, then emit the decimal digits with integer ops.
+    // LCD fields are already padded with spaces by update().
+    uint32_t magnitude = static_cast<uint32_t>(scaled);
+    char text[LCD_COLUMNS];
+    char* const end = text + sizeof(text);
+    char* digit = end;
+    for (uint8_t fraction = 0; fraction < decimals; ++fraction) {
+        *--digit = char('0' + magnitude % 10);
+        magnitude /= 10;
+    }
+    if (decimals > 0) {
+        *--digit = '.';
+    }
+    do {
+        *--digit = char('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude != 0);
+    if (std::signbit(value)) {
+        *--digit = '-';
+    }
+
+    const auto length = end - digit;
+    if (length <= width) {
+        memcpy(field + width - length, digit, length);
+    } else {
+        memset(field, '-', width);
+    }
 }
 
-void DisplayManager::drawScreen4(SpeedMonitor* speedMonitor) {
-    lcd.setCursor(0, 0);
-    lcd.print("Spd Ths %:  ");
-    lcd.setCursor(11, 0);
-    lcd.print(speedMonitor->getThresholdRatio(), 1);
-}
-
-void DisplayManager::drawScreen5(THCController* thc) {
-    lcd.setCursor(0, 0);
-    lcd.print("PID Kp:      ");
-    lcd.setCursor(8, 0);
-    lcd.print(thc->getKp(), 3);
-}
-
-void DisplayManager::drawScreen6(THCController* thc) {
-    lcd.setCursor(0, 0);
-    lcd.print("PID Ki:      ");
-    lcd.setCursor(8, 0);
-    lcd.print(thc->getKi(), 4);
-}
-
-void DisplayManager::drawScreen7(THCController* thc) {
-    lcd.setCursor(0, 0);
-    lcd.print("PID Kd:      ");
-    lcd.setCursor(8, 0);
-    lcd.print(thc->getKd(), 3);
-}
-
-void DisplayManager::resetCachedValues() {
-    lastActualVoltage = -1.0f;
-    lastSetpoint = -1.0f;
-    lastSpeed = -1;
-    lastTgtArrow = false;
-    lastActArrow = false;
-    lastZDelta = -999.0f;
-    lastTempCorrectionFactor = -1.0f;
-    lastUncorrectedFast = -1.0f;
-    lastAdjustedVoltage = -1.0f;
+void DisplayManager::notifyAntiDiveActivated(uint32_t startTime) {
+    showAntiDive = true;
+    antiDiveAt = startTime;
 }

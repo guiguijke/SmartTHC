@@ -1,0 +1,10 @@
+{
+  "sources": [
+    "test/host/control/test.cpp",
+    "src/THCController.cpp",
+    "src/SpeedMonitor.cpp",
+    "@AccelStepper/src/AccelStepper.cpp"
+  ],
+  "includes": ["test/host/control", "src", "@AccelStepper/src"],
+  "defines": ["ARDUINO=100", "USE_IMPERIAL=0", "ARC_OK_PIN=0", "DEFAULT_VOLTAGEDIVIDER=81.7"]
+}
