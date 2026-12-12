@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+- Hold Z during brief positive voltage spikes, including the first 2 s of THC activation. Resume PID after 30 ms clear of the spike or hand over to the existing lift logic on a confirmed rise. Added `SPIKE_HOLD` status and debug events.
+
 ## [2.7.0] - 2026-12-03
 
 - LCD traffic now advances one I²C phase per loop. An error invalidates the displayed image and starts bus and LCD recovery. A periodic resynchronization also restores a display that lost its contents while the backpack continued acknowledging writes. A two-second encoder press or `LCD_RESET` requests immediate recovery. `STATUS` exposes separate error and maintenance counters.

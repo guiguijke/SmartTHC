@@ -68,6 +68,7 @@ public:
     bool isWatchdogReady() const { return watchdogReady; }
     bool isZOwnershipReady() const { return zOwnership == ZOwnership::THC; }
     bool isAdcVoltageValid() const { return adcVoltageValid; }
+    bool isSpikeHolding() const { return spikeHold != SpikeHold::Off; }
     bool isAntiDiveActive() const { return antiDiveActive; }
     bool isAntiDiveHolding() const { return antiDiveHolding; }
     bool isAntiDiveReturnRequired() const { return antiDiveReturnRequired; }
@@ -173,6 +174,10 @@ private:
     ZOwnership zOwnership;
     uint32_t zRelayTransitionTimeUs;
 
+    enum class SpikeHold : uint8_t { Off, Holding, Recovering };
+    SpikeHold spikeHold = SpikeHold::Off;
+    uint32_t spikeReturnTime = 0;
+
     // Anti-dive
     bool antiDiveActive;
     bool antiDiveHolding;
@@ -200,6 +205,7 @@ private:
     // Internal methods
     void readAndFilterVoltage();
     void updateSlowFilter(uint32_t currentTime);
+    void updateSpikeHold(uint32_t currentTime, bool voltageHigh);
     void updateAntiDive(uint32_t currentTime);
     void updateAntiDiveRecovery(uint32_t currentTime);
     void finishAntiDive(uint32_t currentTime, AntiDiveEndReason reason);

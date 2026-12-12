@@ -148,6 +148,21 @@ void countLiftsWhenDebugIsOff() {
 
     run(4000);
     assert(fixture.thc.isZOwnershipReady());
+    Serial.feed("DEBUG\n");
+    run(5);
+    hostAdcReading = 11000;
+    run(40);
+    Serial.feed("STATUS\n");
+    run(30);
+    assert(Serial.tx.find("state=SPIKE_HOLD") != std::string::npos);
+    hostAdcReading = 7000;
+    run(80);
+    assert(Serial.tx.find("SPIKE_HOLD start") != std::string::npos);
+    assert(Serial.tx.find("SPIKE_HOLD end") != std::string::npos);
+    assert(Serial.tx.find("anti-dive TRIGGERED") == std::string::npos);
+    Serial.feed("DEBUG\n");
+    run(5);
+    Serial.tx.clear();
     hostAdcReading = 11000;
     run(300);
     assert(fixture.thc.isAntiDiveActive());

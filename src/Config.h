@@ -185,6 +185,7 @@ const unsigned long MAX_ANTI_DIVE_DURATION = 1000;  // ms - stop lift travel and
 // (e.g. Hypertherm 45A Sync). A hard minimum keeps small-setpoint setups safe.
 const float ANTI_DIVE_THRESHOLD_RATIO = 0.05f;      // 5 % of setpoint
 const float ANTI_DIVE_THRESHOLD_MIN   = 5.0f;       // absolute minimum (V)
+const uint32_t SPIKE_HOLD_RETURN_MS = 30;           // Continuous time clear of the spike before PID resumes
 const float RETURN_THRESHOLD = 3.0f;                // V - deactivation threshold
 const uint32_t ANTI_DIVE_RETURN_CONFIRM_MS = 30;     // Require a sustained voltage return
 const uint32_t ANTI_DIVE_ARC_OFF_CONFIRM_MS = 300;   // Discard the latch after a confirmed arc end
@@ -209,7 +210,7 @@ const int SLOW_FILTER_CONVERGE_SAMPLES = 50;
 // Anti-dive ignore period after THC becomes active. The first seconds after
 // arc transfer contain energetic pierce/kerf transients and the slow filter
 // is still settling; disabling anti-dive during this window avoids false
-// lifts while still allowing normal PID height correction.
+// lifts. A voltage spike can still hold Z during this window.
 const unsigned long ANTI_DIVE_IGNORE_AFTER_START_MS = 2000;  // ms
 
 // ============================================================================

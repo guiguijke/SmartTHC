@@ -78,6 +78,7 @@ private:
     bool lastArcDetected;
     bool lastStabilized;
     bool lastThcActive;
+    bool lastSpikeHold;
     bool lastAntiDiveActive;
     bool lastAntiDiveHolding;
     bool lastThcSig;

@@ -146,7 +146,7 @@ void THCController::update(uint32_t currentTime) {
     updateRelays();
     updateAntiDive(currentTime);
 
-    if (isZOwnershipReady() && !antiDiveActive) {
+    if (isZOwnershipReady() && !antiDiveActive && !isSpikeHolding()) {
         normalTHCControl(sampleTimeUs);
     }
 }
@@ -176,7 +176,7 @@ void THCController::runMotor() {
         if (!antiDiveHolding) {
             stepper.run();
         }
-    } else {
+    } else if (!isSpikeHolding()) {
         stepper.runSpeed();
     }
 }
@@ -277,7 +277,9 @@ void THCController::updateSlowFilter(uint32_t currentTime) {
         return;
     }
     // Keep the pre-void reference through the lift and any timeout hold.
-    if (slowAverageReady && !antiDiveReturnRequired &&
+    // Finish initial convergence even if a spike arrives during startup.
+    const bool freezeReference = antiDiveReturnRequired || (isSpikeHolding() && slowFilterConverged);
+    if (slowAverageReady && !freezeReference &&
         currentTime - lastSlowSampleTime >= SLOW_SAMPLE_INTERVAL_MS) {
 
         float avgRaw = slowAverageSum / SLOW_AVERAGE_SIZE;
@@ -309,8 +311,27 @@ void THCController::updateSlowFilter(uint32_t currentTime) {
     }
 }
 
+void THCController::updateSpikeHold(uint32_t currentTime, bool voltageHigh) {
+    // Stop at the current step, even while the lift is still inhibited.
+    // A rise below the target still needs normal upward PID correction.
+    if (voltageHigh && fastVoltage > Setpoint) {
+        if (!isSpikeHolding()) {
+            stopMotor();
+            resetPid();
+        }
+        spikeHold = SpikeHold::Holding;
+    } else if (spikeHold == SpikeHold::Holding) {
+        spikeHold = SpikeHold::Recovering;
+        spikeReturnTime = currentTime;
+    } else if (spikeHold == SpikeHold::Recovering &&
+               currentTime - spikeReturnTime >= SPIKE_HOLD_RETURN_MS) {
+        spikeHold = SpikeHold::Off;
+    }
+}
+
 void THCController::updateAntiDive(uint32_t currentTime) {
     if (!thcActive || !isZOwnershipReady()) {
+        spikeHold = SpikeHold::Off;
         antiDivePending = false;
         if (antiDiveActive) {
             finishAntiDive(currentTime, AntiDiveEndReason::Disarmed);
@@ -339,11 +360,13 @@ void THCController::updateAntiDive(uint32_t currentTime) {
 
     const float dropThreshold = max(ANTI_DIVE_THRESHOLD_MIN,
                                     static_cast<float>(Setpoint) * ANTI_DIVE_THRESHOLD_RATIO);
+    const bool voltageHigh = fastVoltage > slowVoltage + dropThreshold;
+    updateSpikeHold(currentTime, voltageHigh);
     if (currentTime - thcActiveStartTime >= ANTI_DIVE_IGNORE_AFTER_START_MS) {
         antiDiveStartDelayPassed = true;
     }
     if (!adcWarmedUp || !slowFilterConverged || !antiDiveStartDelayPassed ||
-        fastVoltage <= slowVoltage + dropThreshold) {
+        !voltageHigh) {
         antiDivePending = false;
         return;
     }
@@ -357,6 +380,7 @@ void THCController::updateAntiDive(uint32_t currentTime) {
         return;
     }
 
+    spikeHold = SpikeHold::Off;
     antiDiveActive = true;
     antiDiveReturnRequired = true;
     justAntiDiveActivated = true;
@@ -628,5 +652,6 @@ void THCController::clearAntiDiveJustActivated() {
 void THCController::reset() {
     resetPid();
     stopMotor();
+    spikeHold = SpikeHold::Off;
     antiDivePending = false;
 }

@@ -252,6 +252,61 @@ void testPidUsesSampleIntervals() {
     CHECK(rig.thc.getPidOutput() == 0.0);
 }
 
+void testSpikeHoldBeforeAndAfterLiftArming() {
+    for (const uint32_t elapsedMs : {448u, 2400u}) {
+        Rig rig;
+        rig.thc.setSetpoint(140);
+        rig.setVoltage(140);
+        rig.until([&rig] { return rig.thc.isZOwnershipReady(); }, 1500);
+        rig.advance(elapsedMs * 1000);
+        rig.setVoltage(150.1f);
+        rig.until([&rig] { return rig.thc.isSpikeHolding(); }, 25);
+        const auto heldAt = stepDirections.size();
+        CHECK(rig.thc.getPidOutput() == 0.0);
+        rig.advance(40000);
+        rig.setVoltage(140);
+        rig.advance(25000);
+        CHECK(rig.thc.isSpikeHolding());
+        // A second pulse interrupts recovery and starts a fresh confirmation.
+        rig.setVoltage(150);
+        rig.advance(25000);
+        rig.setVoltage(140);
+        rig.advance(25000);
+        CHECK(rig.thc.isSpikeHolding());
+        CHECK(!rig.thc.isAntiDiveActive());
+        CHECK(stepDirections.size() == heldAt);
+        rig.until([&rig] { return !rig.thc.isSpikeHolding(); }, SPIKE_HOLD_RETURN_MS);
+        CHECK(stepDirections.size() == heldAt);
+        CHECK(!rig.thc.getAntiDiveEvent().justActivated);
+        rig.setVoltage(137);
+        rig.advance(40000);
+        allNewStepsUp(heldAt);
+    }
+}
+
+void testSpikeHoldEscalationAndRevocation() {
+    Rig rig;
+    rig.advance(1500000);
+    rig.setVoltage(DEFAULT_SETPOINT + 20);
+    rig.until([&rig] { return rig.thc.isSpikeHolding(); }, 25);
+    const auto heldAt = stepDirections.size();
+    rig.advance(250000);
+    CHECK(rig.thc.isSpikeHolding() && !rig.thc.isAntiDiveActive());
+    CHECK(stepDirections.size() == heldAt);
+    pinLevels[THC_OFF_PIN] = LOW;
+    rig.advance(1000);
+    CHECK(!rig.thc.isZOwnershipReady() && !rig.thc.isSpikeHolding());
+    CHECK(!rig.thc.isAntiDiveReturnRequired());
+    pinLevels[THC_OFF_PIN] = HIGH;
+    rig.until([&rig] { return rig.thc.isSpikeHolding(); }, 1000);
+    rig.advance((ANTI_DIVE_IGNORE_AFTER_START_MS - Z_RELAY_SETTLE_MS) * 1000);
+    CHECK(!rig.thc.isAntiDiveActive() && stepDirections.size() == heldAt);
+    rig.until([&rig] { return rig.thc.isAntiDiveActive(); }, ANTI_DIVE_CONFIRM_MS + 5);
+    CHECK(!rig.thc.isSpikeHolding());
+    rig.advance(35000);
+    allNewStepsUp(heldAt);
+}
+
 void testLiftDirectionHoldAndRevocation() {
     Rig rig;
     rig.advance(3200000);
@@ -346,6 +401,8 @@ int main() {
     testRailRevokesOwnership();
     testZeroThresholdAndClockRollover();
     testPidUsesSampleIntervals();
+    testSpikeHoldBeforeAndAfterLiftArming();
+    testSpikeHoldEscalationAndRevocation();
     testLiftDirectionHoldAndRevocation();
     testPersistentVoidSurvivesRevocationAndAdcBounce();
     std::puts("Control tests passed");

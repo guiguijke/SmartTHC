@@ -15,6 +15,7 @@ Licensed under the [GNU General Public License v3 (GPL v3)](#license).
 ## Features
 
 - **PID height control** targets a 1 ms sample interval (`PID_INTERVAL_US`, 1 kHz) and calculates I and D from the elapsed time between measurements.
+- **Brief voltage spikes** pause PID motion at the current Z step. This works during the first 2 s of THC activation, when the anti-dive lift is still inhibited. A sustained rise can still trigger the normal lift once armed.
 - **Anti-dive Z lift** retracts by up to `ANTI_DIVE_LIFT_MM` (default 3 mm) on a sustained voltage rise. If the voltage stays high after the lift times out, Z holds. A gate closure immediately relinquishes Z. Reacquiring it over the same void resumes the hold without issuing another lift.
 - **THC_OFF re-stabilization** (300 ms delay) — prevents torch dive on small oblong holes
 - **Motion-gated THC activation** — THC starts only after confirmed XY cut motion, with a configurable post-motion delay to avoid pierce-phase triggering
@@ -116,6 +117,7 @@ Three additional motor-envelope flags (`STEPPER_MAX_SPEED`, `STEPPER_ACCELERATIO
 | `SLOW_AVERAGE_SIZE` / `SLOW_SAMPLE_INTERVAL_MS` | 10 / 10 ms | Rolling average ahead of the anti-dive reference, pushed into the slow buffer at 100 Hz |
 | `N_SLOW` / `ALPHA_SLOW` | 200 / 0.8 | Anti-dive reference length and slow EMA |
 | `ANTI_DIVE_THRESHOLD_MIN` / `ANTI_DIVE_THRESHOLD_RATIO` | 5 V / 5 % | Activation when fast voltage exceeds the slow reference by `max(5 V, 5 % of setpoint)`, held for `ANTI_DIVE_CONFIRM_MS` (100 ms) |
+| `SPIKE_HOLD_RETURN_MS` | 30 ms | Resume PID with cleared history after the spike condition stays clear for this long |
 | `RETURN_THRESHOLD` | 3 V | Anti-dive release when fast voltage is at or below the slow voltage captured at activation, plus 3 V |
 | `MAX_ANTI_DIVE_DURATION` | 1000 ms | Maximum time allowed for lift motion. A persistent voltage rise keeps PID descent inhibited. |
 | `ANTI_DIVE_RETURN_CONFIRM_MS` / `ANTI_DIVE_ARC_OFF_CONFIRM_MS` | 30 ms / 300 ms | Clear the descent inhibit after a sustained return below the captured voltage limit or a confirmed end of the cut. In voltage-only mode a saturated ADC cannot establish that the arc is off. |
@@ -131,10 +133,11 @@ The anti-dive lift trusts that positive Z steps move the torch **up**. Before an
 
 1. Disconnect the plasma source. Use low-voltage simulated inputs. Enable with D10 LOW and permit THC with D11 HIGH. The default build derives arc presence from A0. For a build with `ARC_OK_PIN=1`, also assert D12 LOW.
 2. With the default divisor (81.7) and correction factor (1.00), feed A0 about 1.35 V relative to board ground to simulate 110 V. Start with X/Y motion stopped. Confirm the THC leaves Z with the CNC, including when the speed threshold is set to zero.
-3. Feed D2 with 5 kHz of X step pulses. At the default 200 steps/mm this represents 1500 mm/min, above the default enable threshold of 1040 mm/min. Send `STATUS` and wait for `THC_ACTIVE`. Verify low voltage commands upward correction and high voltage commands downward correction. The PID now uses measured elapsed time. Revalidate saved gains and the response to a small input change before permitting larger corrections.
-4. After 2 s of continuous THC activation at the setpoint, raise the simulated voltage from 110 V to 130 V and hold it. Verify the first lift step is upward and compare measured travel with `ANTI_DIVE_LIFT_MM`. After the 1 s lift deadline, verify `ANTI_DIVE_HOLD` and no descending STEP train. Bring voltage back to the original reference to release.
-5. Repeat and deassert D11 during the lift. Observe D6 (STEP), D9/D13 (relay commands) and the driver-side signals. Confirm no further THC steps after the firmware sees the inhibit and that the contacts have settled before the first step on reacquisition. Repeat with D10 disabled.
-6. Run a simulated cut with the LCD unavailable. Check the STEP train and monitor the peak loop and PID intervals with `DEBUG`. Restore the LCD connection and verify the full image returns. If the panel loses its contents while the backpack continues to acknowledge writes, the one-minute periodic resynchronization restores the page. A two-second encoder-button hold or `LCD_RESET` requests immediate recovery. A short press continues to change screens.
+3. Feed D2 with 5 kHz of X step pulses. At the default 200 steps/mm this represents 1500 mm/min, above the default enable threshold of 1040 mm/min. Send `STATUS` and wait for `THC_ACTIVE`. Use small changes within the anti-dive threshold to verify that low voltage commands upward correction and high voltage commands downward correction. The PID now uses measured elapsed time. Revalidate saved gains and the response to a small input change before permitting larger corrections.
+4. With `DEBUG` enabled, briefly raise the simulated voltage from 110 V to 120 V for 50 ms, then restore 110 V. Test during the first 2 s of continuous THC activation and again after that interval. Check for `SPIKE_HOLD start` and `SPIKE_HOLD end` with the same Z step count, no lift and no STEP pulses during the hold.
+5. After 2 s of continuous THC activation at the setpoint, raise the simulated voltage from 110 V to 130 V and hold it. Verify the first lift step is upward and compare measured travel with `ANTI_DIVE_LIFT_MM`. After the 1 s lift deadline, verify `ANTI_DIVE_HOLD` and no descending STEP train. Bring voltage back to the original reference to release.
+6. Repeat and deassert D11 during the lift. Observe D6 (STEP), D9/D13 (relay commands) and the driver-side signals. Confirm no further THC steps after the firmware sees the inhibit and that the contacts have settled before the first step on reacquisition. Repeat with D10 disabled.
+7. Run a simulated cut with the LCD unavailable. Check the STEP train and monitor the peak loop and PID intervals with `DEBUG`. Restore the LCD connection and verify the full image returns. If the panel loses its contents while the backpack continues to acknowledge writes, the one-minute periodic resynchronization restores the page. A two-second encoder-button hold or `LCD_RESET` requests immediate recovery. A short press continues to change screens.
 
 If any direction is wrong, set `-D Z_DIR_INVERT=1` in `platformio.ini`, rebuild, re-flash. Both PID and lift will correct in one shot.
 
@@ -161,6 +164,8 @@ Serial output is gated by the `DEBUG` command (toggle). Two kinds of lines are e
   EV: t=176705 THC inactive reason=THC_SIG_LOW
   EV: t=180908 anti-dive TRIGGERED fast=128.5 slow=118.2 drop=+10.3V
   ```
+
+`SPIKE_HOLD` begins when the filtered fast voltage exceeds both the setpoint and the slow reference plus the anti-dive threshold. At a 140 V setpoint the threshold is 7 V above the reference. The controller stops at the step reached on detection. It freezes the slow reference once converged and keeps the relays until a gate closes. The lift still requires 2 s of continuous authorization, a converged reference and 100 ms of excess voltage after arming. `DEBUG` logs both hold edges even between status lines. An end event can also indicate a transition to a lift or loss of authorization.
 
 Use `STATUS` for the inhibit reason. `WDT_FAULT` and `ADC_INVALID` inhibit Z. `WAIT_RELAY` covers the interval between a grant request and settled ownership. `ANTI_DIVE_HOLD` indicates that the lift deadline elapsed while voltage was still high. In debug mode, loop statistics include `max_us` and `max_pid_gap_us` over each ten-second window.
 

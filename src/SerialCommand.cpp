@@ -29,6 +29,7 @@ SerialCommand::SerialCommand()
     , lastArcDetected(false)
     , lastStabilized(false)
     , lastThcActive(false)
+    , lastSpikeHold(false)
     , lastAntiDiveActive(false)
     , lastAntiDiveHolding(false)
     , lastThcSig(false)
@@ -206,6 +207,7 @@ const char* SerialCommand::currentStateLabel(THCController* thc, SpeedMonitor* s
     if (thc->isTHCActive() && !thc->isZOwnershipReady()) return "WAIT_RELAY";
     if (thc->isAntiDiveHolding())     return "ANTI_DIVE_HOLD";
     if (thc->isAntiDiveActive())      return "ANTI_DIVE";
+    if (thc->isSpikeHolding())       return "SPIKE_HOLD";
     if (thc->isTHCActive())           return "THC_ACTIVE";
     return "ARMED";
 }
@@ -264,6 +266,14 @@ void SerialCommand::detectEvents(unsigned long currentTime, THCController* thc, 
             output.print(" THC inactive reason=");
             output.println(currentStateLabel(thc, speed));
         }
+    }
+    if (thc->isSpikeHolding() != lastSpikeHold) {
+        lastSpikeHold = thc->isSpikeHolding();
+        output.print("EV: t="); output.print(currentTime);
+        output.print(lastSpikeHold ? " SPIKE_HOLD start fast=" : " SPIKE_HOLD end fast=");
+        output.print(thc->getFastVoltage(), 1);
+        output.print(" slow="); output.print(thc->getSlowVoltage(), 1);
+        output.print(" z="); output.println(thc->getMotorPosition());
     }
     if (adActive != lastAntiDiveActive && !adHolding) {
         output.print("EV: t="); output.print(currentTime);
@@ -361,6 +371,7 @@ void SerialCommand::logStatus(unsigned long currentTime, THCController* thc, Spe
         lastStabilized     = thc->isPlasmaStabilized();
         lastThcSig         = thc->isTHCOff();
         lastThcActive      = thc->isZOwnershipReady();
+        lastSpikeHold      = thc->isSpikeHolding();
         lastAntiDiveActive = thc->isAntiDiveActive();
         lastAntiDiveHolding = thc->isAntiDiveHolding();
         lastMotionGate     = thc->isCutMotionGateReady();
