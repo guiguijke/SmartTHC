@@ -2,9 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [2.8.0] - 2026-12-20
 
-- Hold Z during brief positive voltage spikes, including the first 2 s of THC activation. Resume PID after 30 ms clear of the spike or hand over to the existing lift logic on a confirmed rise. Added `SPIKE_HOLD` status and debug events.
+- The THC now holds Z in place when the fast arc voltage exceeds the setpoint and rises above the slow reference by more than the anti-dive threshold. This protects against a downward correction during a brief spike, including the first 2 seconds of THC activation. PID control resumes after 30 ms clear of the spike. A sustained rise can still trigger the normal anti-dive lift once armed.
+- `STATUS` reports `state=SPIKE_HOLD` during the pause. With `DEBUG` enabled, the start and end events include both voltage readings and the Z step count. This makes short holds visible between 150 ms status samples.
+- On the Uno R4 Minima, X/Y step interrupts now use the CPU cycle counter for the 3 µs debounce interval. Previously, a step interrupt could call `micros()` during another read, causing the clock to appear to jump backward. This could trigger an early PID update and produce `max_us` or `max_pid_gap_us` values near 4,294,967,296 in the debug log.
+- Added regression tests for brief spikes, the transition to a sustained anti-dive lift, serial events, simultaneous X/Y pulses and cycle counter rollover.
 
 ## [2.7.0] - 2026-12-03
 

@@ -1,0 +1,5 @@
+{
+  "sources": ["test/host/step_clock/test.cpp", "src/SpeedMonitor.cpp"],
+  "includes": ["test/host/step_clock", "src"],
+  "defines": ["ARDUINO_UNOR4_MINIMA", "F_CPU=48000000UL", "USE_IMPERIAL=0"]
+}

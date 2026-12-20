@@ -6,11 +6,31 @@
 
 #include "SpeedMonitor.h"
 
+namespace {
+#if defined(ARDUINO_UNOR4_MINIMA)
+// A nested Renesas micros() call can re-enable AGT0 while the foreground
+// is still reading its timestamp. Debounce in CPU cycles, independent of AGT0.
+constexpr uint32_t STEP_TICKS_PER_US = F_CPU / 1000000UL;
+
+inline uint32_t stepTicks() {
+    return DWT->CYCCNT;
+}
+#else
+constexpr uint32_t STEP_TICKS_PER_US = 1;
+
+inline uint32_t stepTicks() {
+    return micros();
+}
+#endif
+
+constexpr uint32_t DEBOUNCE_TICKS = DEBOUNCE_US * STEP_TICKS_PER_US;
+}
+
 // Static member definitions
 volatile uint16_t SpeedMonitor::stepCountX = 0;
 volatile uint16_t SpeedMonitor::stepCountY = 0;
-volatile uint32_t SpeedMonitor::lastStepXTime = 0;
-volatile uint32_t SpeedMonitor::lastStepYTime = 0;
+volatile uint32_t SpeedMonitor::lastStepXTicks = 0;
+volatile uint32_t SpeedMonitor::lastStepYTicks = 0;
 
 SpeedMonitor::SpeedMonitor()
     : cutSpeed(DEFAULT_CUT_SPEED)
@@ -37,6 +57,12 @@ SpeedMonitor::SpeedMonitor()
 void SpeedMonitor::begin() {
     pinMode(STEP_X_PIN, INPUT);
     pinMode(STEP_Y_PIN, INPUT);
+
+#if defined(ARDUINO_UNOR4_MINIMA)
+    // Leave the counter running if a debugger or another library uses it.
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+#endif
 
     // Attach interrupts
     attachInterrupt(digitalPinToInterrupt(STEP_X_PIN), onStepX, FALLING);
@@ -146,17 +172,17 @@ bool SpeedMonitor::isCutMotionReady(uint32_t currentTime) {
 
 // Interrupt handlers
 void SpeedMonitor::onStepX() {
-    uint32_t now = micros();
-    if (now - lastStepXTime > DEBOUNCE_US) {
+    const uint32_t now = stepTicks();
+    if (now - lastStepXTicks > DEBOUNCE_TICKS) {
         stepCountX++;
     }
-    lastStepXTime = now;
+    lastStepXTicks = now;
 }
 
 void SpeedMonitor::onStepY() {
-    uint32_t now = micros();
-    if (now - lastStepYTime > DEBOUNCE_US) {
+    const uint32_t now = stepTicks();
+    if (now - lastStepYTicks > DEBOUNCE_TICKS) {
         stepCountY++;
     }
-    lastStepYTime = now;
+    lastStepYTicks = now;
 }

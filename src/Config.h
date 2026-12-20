@@ -9,7 +9,7 @@
 
 #include <Arduino.h>
 
-constexpr char FIRMWARE_VERSION[] = "2.7.0";
+constexpr char FIRMWARE_VERSION[] = "2.8.0";
 
 // ============================================================================
 // PINS - Arduino Uno R4 Minima

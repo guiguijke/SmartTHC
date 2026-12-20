@@ -44,8 +44,8 @@ private:
     // Step counters (volatile as modified by ISR)
     static volatile uint16_t stepCountX;
     static volatile uint16_t stepCountY;
-    static volatile uint32_t lastStepXTime;
-    static volatile uint32_t lastStepYTime;
+    static volatile uint32_t lastStepXTicks;
+    static volatile uint32_t lastStepYTicks;
 
     // Speed calculation
     float cutSpeed;
