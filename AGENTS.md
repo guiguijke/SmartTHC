@@ -184,12 +184,12 @@ The firmware is **modular object-oriented C++** orchestrated by `src/main.cpp`.
 | `EncoderManager` | `src/EncoderManager.h/cpp` | KY-040 rotary encoder decoding, button state-machine debounce, click lockout during rotation |
 | `SpeedMonitor` | `src/SpeedMonitor.h/cpp` | X/Y step-pulse ISRs, torch speed calculation, hysteresis-based motion detection, cut-motion gate |
 | `EEPROMManager` | `src/EEPROMManager.h/cpp` | Load/save 7 tunable parameters, validation, deferred writes (1 s batching) to reduce flash wear |
-| `SerialCommand` | `src/SerialCommand.h/cpp` | 115200 serial CLI, `DEBUG`/`STATUS`/`RESET_EEPROM`/`HELP`, structured `key=value` logging, edge-triggered event stream |
+| `SerialCommand` | `src/SerialCommand.h/cpp` | 115200 serial CLI, bench test, diagnostics, LCD recovery and settings reset, structured `key=value` logging, edge-triggered event stream |
 | `Config` | `src/Config.h` | All pin definitions, timing intervals, default PID coefficients, thresholds — no magic numbers elsewhere |
 
 ### THC gating chain
 
-The serial `state` field identifies the first unmet condition or the active control mode. See `SerialCommand::currentStateLabel()` and the bench procedure in `README.md`. `WAIT_RELAY` covers the mechanical settling interval. `ANTI_DIVE_HOLD` signals a held Z after a persistent voltage rise.
+The serial `state` field identifies the first unmet condition or the active control mode. See `SerialCommand::currentStateLabel()` and the bench procedure in `README.md`. `WAIT_RELAY` covers the mechanical settling interval. `SPIKE_HOLD` freezes Z during a voltage spike. `ANTI_DIVE_HOLD` signals a held Z after a persistent voltage rise. In `Z_TEST`, the bench move can own the relays while PID control remains inactive.
 
 ---
 
@@ -224,6 +224,7 @@ Run the host regression suites and verify the target hardware:
    ```
 2. **Check compiler warnings.** The project should build cleanly. Resolve warnings rather than suppressing them without cause.
 3. **Hardware-in-the-loop bench test** before any real cut:
+   - Start with the [quick Z direction check](README.md#quick-z-direction-check). Disconnect the plasma source, keep the CNC idle and provide clearance in both directions. Use A0 at zero, D10 LOW, D11 HIGH and D12 HIGH if fitted. After startup, send `TEST_Z_UP` once. Verify 5 mm of upward travel and restore the CNC Z reference. Then proceed to the simulated cut below.
    - Tie `ENABLE` LOW and `THC_OFF` HIGH. If `ARC_OK_PIN=1`, assert D12 LOW. The standard build derives arc presence from A0.
    - Feed `STEP_X` / `STEP_Y` with a function generator or pulse source.
    - Use a low-voltage source on A0 and the configured divider ratio to simulate arc voltage with the plasma disconnected.
@@ -252,6 +253,8 @@ Commands are case-insensitive. Unknown commands echo back a hint.
 | `DEBUG` | Toggle periodic `key=value` status lines and edge-triggered `EV:` events |
 | `STATUS` | Print an immediate `key=value` status snapshot |
 | `LCD_RESET` | Reinitialize the display cooperatively and restore its current contents |
+| `TEST_Z_UP` | Request one 5 mm upward bench move with plasma disconnected and CNC idle |
+| `STOP` | Cancel only the active Z bench test |
 | `RESET_EEPROM` | Restore tunable parameters to firmware defaults while idle |
 | `HELP` | List commands |
 

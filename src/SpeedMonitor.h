@@ -35,6 +35,7 @@ public:
     bool isCutMotionDetected() const { return cutMotionDetected; }
     bool isCutMotionReady(uint32_t currentTime);
     unsigned long getCutMotionStartTime() const { return cutMotionStartTime; }
+    bool hasRecentStepEdge() const;
 
     // Interrupt handlers (static for attachInterrupt)
     static void onStepX();
@@ -46,6 +47,9 @@ private:
     static volatile uint16_t stepCountY;
     static volatile uint32_t lastStepXTicks;
     static volatile uint32_t lastStepYTicks;
+    static volatile bool edgePending;
+    bool edgeRecent = false;
+    uint32_t lastEdgeTime = 0;
 
     // Speed calculation
     float cutSpeed;

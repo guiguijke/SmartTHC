@@ -9,7 +9,7 @@
 
 #include <Arduino.h>
 
-constexpr char FIRMWARE_VERSION[] = "2.8.0";
+constexpr char FIRMWARE_VERSION[] = "2.9.0";
 
 // ============================================================================
 // PINS - Arduino Uno R4 Minima
@@ -105,6 +105,15 @@ constexpr char FIRMWARE_VERSION[] = "2.8.0";
 
 // Z axis always in mm
 const long ANTI_DIVE_LIFT_STEPS = (long)(ANTI_DIVE_LIFT_MM * STEPS_PER_MM_Z);
+
+// Fixed bench move. Keep its speed and ramp independent of the cutting profile.
+constexpr int Z_TEST_MM = 5;
+constexpr long Z_TEST_STEPS = static_cast<long>(Z_TEST_MM * STEPS_PER_MM_Z + 0.5);
+static_assert(Z_TEST_STEPS > 0, "Z test requires a positive step count");
+constexpr float Z_TEST_SPEED = 2.0f * STEPS_PER_MM_Z;   // 2 mm/s
+constexpr float Z_TEST_ACCEL = 10.0f * STEPS_PER_MM_Z;  // 10 mm/s²
+constexpr uint32_t Z_TEST_TIMEOUT_MS = 5000;
+constexpr uint32_t Z_TEST_RX_TIMEOUT_MS = 2000;  // Maximum idle gap before LF
 
 // ============================================================================
 // PID DEFAULT VALUES

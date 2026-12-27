@@ -26,11 +26,13 @@ int main() {
     assert(DWT->CYCCNT == start);
 
     // Both axes accept simultaneous edges. The first bounce crosses wrap.
+    uint32_t lastYTicks = 0;
     for (unsigned i = 0; i < 250; ++i) {
         SpeedMonitor::onStepX();
         SpeedMonitor::onStepY();
         DWT->CYCCNT += debounce;
         SpeedMonitor::onStepX();
+        lastYTicks = DWT->CYCCNT;
         SpeedMonitor::onStepY();
         DWT->CYCCNT += 200 * cyclesPerUs - debounce;
     }
@@ -46,4 +48,16 @@ int main() {
     }
     speed.update(100);
     assert(std::abs(speed.getFilteredSpeed() - 3000) < 0.01);
+
+    // Even an isolated edge masked by the cycle-counter debounce must
+    // inhibit the bench move, without changing the speed calculation.
+    const uint32_t idleTime = 100 + STEP_TIMEOUT + SPEED_INTERVAL;
+    speed.update(idleTime);
+    assert(!speed.hasRecentStepEdge());
+    // Simulate a wrap back to the last Y timestamp from the first loop.
+    DWT->CYCCNT = lastYTicks;
+    SpeedMonitor::onStepY();
+    assert(speed.hasRecentStepEdge());
+    speed.update(idleTime + SPEED_INTERVAL);
+    assert(speed.hasRecentStepEdge() && speed.getFilteredSpeed() == 0.0f);
 }

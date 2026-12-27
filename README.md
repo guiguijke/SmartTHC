@@ -12,6 +12,8 @@ Website: [https://smartthc.net/](https://smartthc.net/)
 
 Licensed under the [GNU General Public License v3 (GPL v3)](#license).
 
+**Operator guide** · [Check Z direction](#quick-z-direction-check) · [First-cut checklist](#full-control-checks-before-cutting) · [Serial commands](#serial-logging) · [Recover the LCD](#recover-a-frozen-lcd) · [Save or reset settings](#adjust-and-save-settings)
+
 ## Features
 
 - **PID height control** targets a 1 ms sample interval (`PID_INTERVAL_US`, 1 kHz) and calculates I and D from the elapsed time between measurements.
@@ -42,7 +44,7 @@ Modular design — each subsystem is a separate class, orchestrated by `main.cpp
 | **EncoderManager** | KY-040 rotary encoder with state machine debouncing |
 | **SpeedMonitor** | Torch speed from X/Y step interrupts, hysteresis-based motion detection, and cut-start confirmation for THC gating |
 | **EEPROMManager** | Persistent storage of 7 parameters with deferred writes and validation |
-| **SerialCommand** | Debug serial interface, status logging, `RESET_EEPROM` command |
+| **SerialCommand** | Serial commands, Z direction test, status snapshots and debug logs |
 | **Config.h** | All pin definitions, timing intervals, defaults — zero magic numbers |
 
 ## Hardware Requirements
@@ -57,6 +59,8 @@ Modular design — each subsystem is a separate class, orchestrated by `main.cpp
 
 ## Installation
 
+Prebuilt metric and imperial images for the **Uno R4 Minima** are available on the [GitHub releases page](https://github.com/guiguijke/SmartTHC/releases). Check the hardware defaults and SHA-256 values in the release notes. If your wiring, divider or steps per mm differ, build from source with the matching settings.
+
 1. **Clone the repository**:
    ```bash
    git clone https://github.com/guiguijke/SmartTHC.git
@@ -64,22 +68,15 @@ Modular design — each subsystem is a separate class, orchestrated by `main.cpp
 
 2. **Open in VS Code** with the [PlatformIO extension](https://platformio.org/install/ide?install=vscode). PlatformIO will auto-detect `platformio.ini` and install dependencies.
 
-3. **Build and upload**:
+3. **Configure the machine before uploading.** Check the pins in `src/Config.h` and the [build flags](#build-flag-overrides-platformioini) in `platformio.ini`. Match the voltage divider, Z drive and steps per mm to the hardware.
+
+4. **Build and upload** from the project directory with the plasma disconnected and the CNC idle. For imperial units, use `uno_r4_minima_imperial` in both commands.
    ```bash
-   # Build (metric units, default)
    pio run -e uno_r4_minima
-
-   # Build with imperial units
-   pio run -e uno_r4_minima_imperial
-
-   # Upload to board
    pio run -e uno_r4_minima -t upload
-
-   # Serial monitor (baud/echo/EOL are pre-configured in platformio.ini)
-   pio device monitor
    ```
 
-4. **Configure** pin assignments and mechanical constants in `src/Config.h` and `platformio.ini` build flags.
+5. Run the [quick Z direction check](#quick-z-direction-check), then the [full bench checks](#full-control-checks-before-cutting) before cutting.
 
 ## Configuration
 
@@ -129,62 +126,125 @@ Three additional motor-envelope flags (`STEPPER_MAX_SPEED`, `STEPPER_ACCELERATIO
 
 ## Bench testing & first-cut checklist
 
-The anti-dive lift trusts that positive Z steps move the torch **up**. Before any cut on real material, verify this on the bench:
+### Quick Z direction check
 
-1. Disconnect the plasma source. Use low-voltage simulated inputs. Enable with D10 LOW and permit THC with D11 HIGH. The default build derives arc presence from A0. For a build with `ARC_OK_PIN=1`, also assert D12 LOW.
-2. With the default divisor (81.7) and correction factor (1.00), feed A0 about 1.35 V relative to board ground to simulate 110 V. Start with X/Y motion stopped. Confirm the THC leaves Z with the CNC, including when the speed threshold is set to zero.
-3. Feed D2 with 5 kHz of X step pulses. At the default 200 steps/mm this represents 1500 mm/min, above the default enable threshold of 1040 mm/min. Send `STATUS` and wait for `THC_ACTIVE`. Use small changes within the anti-dive threshold to verify that low voltage commands upward correction and high voltage commands downward correction. The PID now uses measured elapsed time. Revalidate saved gains and the response to a small input change before permitting larger corrections.
-4. With `DEBUG` enabled, briefly raise the simulated voltage from 110 V to 120 V for 50 ms, then restore 110 V. Test during the first 2 s of continuous THC activation and again after that interval. Check for `SPIKE_HOLD start` and `SPIKE_HOLD end` with the same Z step count, no lift and no STEP pulses during the hold.
-5. After 2 s of continuous THC activation at the setpoint, raise the simulated voltage from 110 V to 130 V and hold it. Verify the first lift step is upward and compare measured travel with `ANTI_DIVE_LIFT_MM`. After the 1 s lift deadline, verify `ANTI_DIVE_HOLD` and no descending STEP train. Bring voltage back to the original reference to release.
-6. Repeat and deassert D11 during the lift. Observe D6 (STEP), D9/D13 (relay commands) and the driver-side signals. Confirm no further THC steps after the firmware sees the inhibit and that the contacts have settled before the first step on reacquisition. Repeat with D10 disabled.
-7. Run a simulated cut with the LCD unavailable. Check the STEP train and monitor the peak loop and PID intervals with `DEBUG`. Restore the LCD connection and verify the full image returns. If the panel loses its contents while the backpack continues to acknowledge writes, the one-minute periodic resynchronization restores the page. A two-second encoder-button hold or `LCD_RESET` requests immediate recovery. A short press continues to change screens.
-8. With the plasma disconnected and Z inhibited by D10 HIGH, run 5 kHz pulses on D2 and D3 together for at least 100 s. At 200 steps/mm on each axis, expect about 2121 mm/min after the first full speed sample. This crosses a wrap of the 48 MHz CPU cycle counter used for X/Y debounce. Check that speed stays steady and that no `# loop` report shows `max_us` or `max_pid_gap_us` near 4294967296. Those values indicate a backward timestamp.
+Firmware 2.9.0 adds `TEST_Z_UP` to check which way the torch moves. No arc simulator or X/Y pulse generator is needed.
 
-If any direction is wrong, set `-D Z_DIR_INVERT=1` in `platformio.ini`, rebuild, re-flash. Both PID and lift will correct in one shot.
+1. **Disconnect the plasma source and keep the CNC idle.** SmartTHC cannot detect CNC Z commands. Check the drive calibration and leave ample clearance **above and below** the torch. Reversed wiring can move it down. Keep the machine stop within reach.
+2. **Connect over USB.** Run `pio device monitor` from the project directory, or select the board's port in a serial monitor at **115200 baud** with LF or CRLF. Wait through the 3 s startup delay. Send `STATUS` to check the installed version (`firmware_version=2.9.0` for this release). Send `HELP` and check that it lists `TEST_Z_UP`.
+3. **Prepare the inputs.** Keep A0 at zero, D10 (ENABLE) LOW and D11 (THC_OFF) HIGH. With `ARC_OK_PIN=1`, keep D12 HIGH for arc absent. Leave X/Y still for at least one second. Mark or measure the starting height.
+4. **Send `TEST_Z_UP` once** as a complete line, with no arguments. Watch the torch. It should rise **5 mm** at up to 2 mm/s, then stay there. To cancel, release ENABLE (D10 HIGH), set D11 LOW or send `STOP`. The serial command only cancels this test. Use the machine's emergency stop for an emergency.
 
-A polarity-inverted anti-dive doesn't just fail to help — it actively drives the torch **into** the cut piece. Don't skip this check.
+With debug logging off, a completed test produces these two replies.
+
+```text
+TEST_Z_UP ACCEPTED +5 mm
+TEST_Z_UP DONE
+```
+
+**Check the actual motion.** `DONE` confirms that SmartTHC issued the steps. There is no position feedback or automatic return. Both builds command 5 mm (250 pulses at 50 steps/mm). Each new accepted test adds another move.
+
+- **Downward travel** — toggle `Z_DIR_INVERT` between 0 and 1 in `platformio.ini`. This changes direction for the test, PID and anti-dive together.
+- **Incorrect distance** — compare `STEPS_PER_MM_Z` with the driver's microstepping, motor and screw lead. For example, a direct 1.8° motor on an 8 mm lead screw needs 50 steps/mm at half step and 200 at 1/8 step.
+- **After a change** — [rebuild and upload](#installation), check clearance again and repeat the test. Leave the PID gains unchanged for this check.
+
+**Before resuming CNC operation**, disable the THC with D10 HIGH and confirm `z_owned=no` in `STATUS`. Restore the CNC's Z reference using your machine's homing or touch-off procedure, including after a partial move. The CNC does not count SmartTHC's test steps.
+
+#### If the test does not finish
+
+`REFUSED` means the request did not start. `ABORTED` means the test ended early and the torch may have moved. For example, sending `STOP` during the test gives `TEST_Z_UP ABORTED STOP`. If a reply is missing, check the torch and send `STATUS` before considering another move.
+
+| Reason | What to check |
+|---|---|
+| `ENABLE` / `THC_OFF` | D10 must be LOW. D11 must stay HIGH through the 300 ms re-enable delay. |
+| `ARC` / `ADC` | Check A0 and the optional D12 input. Wait for `adc_valid=yes` with the simulated voltage at zero. |
+| `XY_MOTION` | Even one X/Y edge inhibits the test. Stop pulses on D2 and D3 and check for noise. |
+| `BUSY` | Check `state`, `z_owned` and `anti_dive_return_required`. A second request is never queued. |
+| `STALE` | A gap of 2 s or more before LF expired the line. Use send-on-enter mode. |
+| `TX_BUSY` | Let the monitor drain the output. Turn off `DEBUG` if enabled. |
+| `WDT` / `TIMEOUT` | Check `watchdog_ready` and timing logs. The test stops after 5 s if incomplete. Investigate before retrying. |
+| `POSITION` | The requested move would overflow the internal step counter. Stop and investigate `z_pos` before further motion. |
+
+### Full control checks before cutting
+
+Keep the plasma disconnected throughout these checks. Use low-voltage simulated inputs and allow room for Z travel. **Stop if a direction is wrong.** An inverted anti-dive lift can drive the torch into the workpiece.
+
+#### Regulation and inhibits
+
+- [ ] **Stationary machine.** Set D10 LOW and D11 HIGH. The default build derives arc presence from A0. With `ARC_OK_PIN=1`, also assert D12 LOW for this simulation. At the default divider ratio of 81.7 and correction factor of 1.00, about 1.35 V on A0 relative to board ground represents 110 V. With X/Y stopped, confirm `z_owned=no` even with the speed threshold at zero. Restore the operating threshold.
+- [ ] **Motion gate.** Feed D2 with 5 kHz of X step pulses. At 200 steps/mm this represents 1500 mm/min, above the default enable threshold of 1040 mm/min. Send `STATUS` and wait for `state=THC_ACTIVE`.
+- [ ] **PID direction.** Make small changes beyond the 1 V dead zone but below the anti-dive threshold. Voltage below the setpoint should move Z up, voltage above should move it down. The PID uses measured elapsed time. Verify the response with your saved gains before permitting larger corrections.
+
+#### Spikes and anti-dive
+
+- [ ] **Brief spike.** Enable `DEBUG`. Raise simulated voltage from 110 V to 120 V for 50 ms, then restore 110 V. Test during the first 2 s of continuous THC activation and again afterward. Look for `SPIKE_HOLD start` and `SPIKE_HOLD end` with the same Z step count. Verify no STEP pulses or lift during the hold.
+- [ ] **Sustained rise.** After 2 s of continuous THC activation at the setpoint, raise the simulated voltage from 110 V to 130 V and hold it. Verify the first lift step is upward and compare travel with `ANTI_DIVE_LIFT_MM`. After the 1 s lift deadline, expect `ANTI_DIVE_HOLD` and no descending STEP train. Restore the original voltage to release the hold.
+- [ ] **Relay handover.** Repeat the lift and set D11 LOW during motion. Observe D6 (STEP), D9/D13 (relay commands) and driver-side signals. Confirm no further THC steps after the firmware sees the inhibit. On reacquisition, verify the contacts settle before the first step. Repeat with D10 HIGH.
+
+#### Display and timing
+
+- [ ] **LCD unavailable.** Simulate a cut with the LCD unavailable. Check the STEP train and peak loop and PID intervals using `DEBUG`. Restore the LCD connection and verify the full image returns. Test [manual LCD recovery](#recover-a-frozen-lcd).
+- [ ] **X/Y timing.** Inhibit Z with D10 HIGH. Feed 5 kHz pulses to D2 and D3 together for at least 100 s to cross a wrap of the 48 MHz debounce counter. At 200 steps/mm on each axis, expect about 2121 mm/min after the first full speed sample. Verify steady speed and check that no `# loop` report shows `max_us` or `max_pid_gap_us` near 4294967296. Those values indicate a backward timestamp.
 
 ## Serial logging
 
-Serial output is gated by the `DEBUG` command (toggle). Two kinds of lines are emitted:
-
-- **Periodic status** (one line per `LOG_INTERVAL`):
-  ```
-  t=162412 st=THC_ACTIVE v=121.2/120.9 tgt=122.0 out=+0 spd=590 z=+1 ad=off
-  ```
-  `t` = ms since boot · `st` = state label · `v` = fast/slow voltage · `tgt` = setpoint ·
-  `out` = PID output in steps/s · `spd` = torch speed · `z` = Z step position ·
-  `ad` = anti-dive flag.
-
-- **Edge-triggered events** on every real state transition:
-  ```
-  EV: t=159926 plasma stabilized (v=137.3V)
-  EV: t=162104 THC_SIG asserted
-  EV: t=162404 THC re-stab delay DONE
-  EV: t=162404 THC active (v=120.7 tgt=122.0)
-  EV: t=176705 THC inactive reason=THC_SIG_LOW
-  EV: t=180908 anti-dive TRIGGERED fast=128.5 slow=118.2 drop=+10.3V
-  ```
-
-`SPIKE_HOLD` begins when the filtered fast voltage exceeds both the setpoint and the slow reference plus the anti-dive threshold. At a 140 V setpoint the threshold is 7 V above the reference. The controller stops at the step reached on detection. It freezes the slow reference once converged and keeps the relays until a gate closes. The lift still requires 2 s of continuous authorization, a converged reference and 100 ms of excess voltage after arming. `DEBUG` logs both hold edges even between status lines. An end event can also indicate a transition to a lift or loss of authorization.
-
-Use `STATUS` for the inhibit reason. `WDT_FAULT` and `ADC_INVALID` inhibit Z. `WAIT_RELAY` covers the interval between a grant request and settled ownership. `ANTI_DIVE_HOLD` indicates that the lift deadline elapsed while voltage was still high. In debug mode, loop statistics include `max_us` and `max_pid_gap_us` over each ten-second window.
-
-Send commands terminated by LF or CRLF. Commands are case-insensitive.
+Open `pio device monitor` over USB. To select a port explicitly, use `pio device monitor --port COM3 --baud 115200` with your board's port. Commands are case-insensitive and end with LF or CRLF. Replies work with debug logging off.
 
 | Command | Action |
 |---|---|
-| `STATUS` | Read a snapshot including LCD readiness, NACKs, timeouts, Z ownership and whether anti-dive still requires a voltage return. |
-| `DEBUG` | Toggle periodic and event logs. Output is buffered and complete lines can be dropped if the host stops reading. |
+| `HELP` | List available commands. |
+| `STATUS` | Read the firmware version, current state, voltages, speed, Z ownership and LCD diagnostics. |
+| `DEBUG` | Toggle periodic readings, events and timing reports. |
 | `LCD_RESET` | Resynchronize the LCD and repaint the current screen in the background. |
-| `RESET_EEPROM` | Reset all seven settings when idle with a working watchdog, a valid ADC reading and the arc off. During a cut or a fault, the command returns a refusal and keeps the settings. |
-| `HELP` | List commands. |
+| `TEST_Z_UP` | [Check Z direction](#quick-z-direction-check) with the plasma disconnected and CNC idle. |
+| `STOP` | Cancel only the active Z bench test. Leaves CNC and cutting control unaffected. |
+| `RESET_EEPROM` | [Restore all seven settings](#adjust-and-save-settings) to firmware defaults when idle. |
+
+### Diagnose Z motion
+
+1. Send `STATUS`. Check `firmware_version`, then read `state` for the first unmet condition or current mode. `z_owned=yes` means the firmware has allowed time for the relays to settle. During `Z_TEST`, ownership can be granted while `thc_active=no`.
+2. Compare the state with the expected machine inputs.
+
+| State | Interpretation |
+|---|---|
+| `WDT_FAULT` / `ADC_INVALID` | Watchdog unavailable or voltage reading invalid. Z is inhibited. |
+| `Z_TEST` | The Z direction check is in progress. Send `STOP` to cancel the test. |
+| `PLASMA_OFF` / `WAIT_STAB` / `ARC_LOST` | Check the arc signal and `fast_v`. Allow 750 ms for stabilization. `PLASMA_OFF` is expected at idle. |
+| `THC_SIG_OFF` / `ENABLE_OFF` / `WAIT_RESTAB` | Check D11, D10 and the re-enable delay. |
+| `WAIT_SPEED` / `WAIT_MOTION` | Compare `speed` with the configured threshold. Sustained X/Y motion is required. |
+| `WAIT_RELAY` / `THC_ACTIVE` | Relay handover in progress or regulation active. |
+| `SPIKE_HOLD` | A voltage spike paused motion. Check the fast and slow voltages in the event log. |
+| `ANTI_DIVE` / `ANTI_DIVE_HOLD` | Lift requested or Z held while waiting for voltage recovery. Check `anti_dive_return_required`. |
+
+For intermittent issues, send `DEBUG` once, capture the event and send `DEBUG` again to stop logging. Expect a snapshot every 150 ms, event lines between samples and a `# loop` report every 10 s.
+
+```text
+EV: t=162404 THC active (v=120.7 tgt=122.0)
+t=162412 st=THC_ACTIVE v=121.2/120.9 tgt=122.0 out=+0 spd=1500 z=+1 ad=off
+EV: t=176705 THC inactive reason=THC_SIG_OFF
+```
+
+Read `t` in milliseconds since boot, `st` as the state, `v` as fast/slow voltage and `tgt` as the setpoint. `out` is PID output in steps/s, `spd` is X/Y speed, `z` is the commanded Z step count and `ad` shows anti-dive status. Compare `max_us` and `max_pid_gap_us` across ten-second windows. If `serial_dropped_lines` increases in `STATUS`, the monitor may have missed complete lines.
+
+`SPIKE_HOLD` begins when fast voltage exceeds both the setpoint and the slow reference plus the anti-dive threshold (7 V at a 140 V setpoint). The controller holds Z, freezes the slow reference once converged and keeps the relays until a gate closes. The lift still requires 2 s of continuous authorization, a converged reference and 100 ms of excess voltage after arming. A hold end event can also signal a lift or loss of authorization.
+
+### Recover a frozen LCD
+
+1. Send `STATUS` and record `lcd_ready`, `lcd_nacks`, `lcd_timeouts` and `lcd_resyncs`.
+2. Hold the encoder button for 2 s or send `LCD_RESET`. Both actions redraw the current page in the background. Only the serial command replies with `LCD resync requested`.
+3. Confirm that the display updates again and compare a second `STATUS` with the first. Rising NACK or timeout counts indicate I²C communication errors. Even if the adapter keeps acknowledging writes, the firmware refreshes the panel every minute. `lcd_periodic_refreshes` counts these refreshes.
+
+### Adjust and save settings
+
+Short-press the encoder to advance one screen. Turn it to change the displayed value. Starting from the main screen, the seven settings are `Set V`, `V Corr`, `CutSpd`, `Spd Ths`, `PID Kp`, `PID Ki` and `PID Kd`. Record your working values before changing them.
+
+- **Voltage calibration.** On `V Corr`, `B` shows the uncorrected voltage and `A` previews the edited factor. Short-press to leave the screen and queue the change. The current cut keeps its original calibration. Look for `Voltage calibration applied` when idle.
+- **Saving.** Other adjustments take effect immediately. The firmware saves automatically with the arc off, a valid ADC reading, anti-dive recovery cleared and no Z test running. Write attempts are spaced at least 1 s apart. Leave power on for a few seconds under these conditions, then verify the values on the next startup.
+- **Factory settings.** With the machine idle and the watchdog ready, send `RESET_EEPROM` only if you intend to replace all seven values, including your PID gains. Expect `Defaults applied; EEPROM save pending`. Allow time for the save and recheck the operating settings before cutting. A refused reset keeps the existing values.
 
 ### Settings on upgrade
 
-The v2.5.2-and-later legacy EEPROM format (marker 0xAB at address 40) has no unit marker for cut speed. Boards still on the overlapping v2.5.1-or-earlier layout start from firmware defaults. On first upgrade, a nonzero legacy speed takes the default for the current build. Zero remains zero. Re-enter the actual cutting speed before the bench test. Valid setpoint, voltage correction, threshold ratio and PID gains are migrated. Subsequent metric/imperial changes convert the stored speed through mm/min. Keep the controller powered after ending the cut to allow the deferred save.
-
-The calibration screen shows the uncorrected voltage (`B`) and a live preview with the edited factor (`A`). Leaving the screen queues the factor until the arc is off, the ADC is valid and the anti-dive latch has cleared. The current cut continues with its original calibration.
+The v2.5.2-and-later legacy EEPROM format (marker 0xAB at address 40) has no unit marker for cut speed. Boards still on the overlapping v2.5.1-or-earlier layout start from firmware defaults. On first upgrade, a nonzero legacy speed takes the default for the current build. Zero remains zero. Re-enter the actual cutting speed before the bench test. Valid setpoint, voltage correction, threshold ratio and PID gains are migrated. Subsequent metric/imperial changes convert the stored speed through mm/min.
 
 ### Regression tests
 

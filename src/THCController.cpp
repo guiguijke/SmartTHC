@@ -5,6 +5,7 @@
  */
 
 #include "THCController.h"
+#include <limits.h>
 #include <stdlib.h>  // qsort for trimmed average
 
 // qsort comparator for float array
@@ -143,6 +144,16 @@ void THCController::update(uint32_t currentTime) {
     updatePlasmaState(currentTime);
     updateSlowFilter(currentTime);
     updateTHCState(currentTime);
+    if (zTestActive) {
+        // Check a fresh ADC sample before taking the relays. Keep both
+        // cutting modes out of the stepper until the test has released Z.
+        if (const char* fault = zTestInterlock()) {
+            finishZTest(fault);
+        } else {
+            updateRelays();
+        }
+        return;
+    }
     updateRelays();
     updateAntiDive(currentTime);
 
@@ -152,6 +163,14 @@ void THCController::update(uint32_t currentTime) {
 }
 
 void THCController::runMotor() {
+    if (zTestActive) {
+        if (const char* fault = zTestInterlock()) {
+            finishZTest(fault);
+        } else if (isZOwnershipReady() && !stepper.run()) {
+            finishZTest("DONE");
+        }
+        return;
+    }
     if (!watchdogReady || !thcActive || !isZOwnershipReady()) {
         return;
     }
@@ -179,6 +198,78 @@ void THCController::runMotor() {
     } else if (!isSpikeHolding()) {
         stepper.runSpeed();
     }
+}
+
+const char* THCController::zTestInterlock() const {
+    if (!watchdogReady) {
+        return zTestActive ? "ABORTED WDT" : "WDT";
+    }
+    if (!adcWarmedUp || !adcVoltageValid) {
+        return zTestActive ? "ABORTED ADC" : "ADC";
+    }
+    if (plasmaPinLow || arcDetected || rawVoltage * voltageCorrectionFactor > ARC_THRESHOLD
+#if ARC_OK_PIN
+        || digitalRead(PLASMA_PIN) == LOW
+#endif
+    ) {
+        return zTestActive ? "ABORTED ARC" : "ARC";
+    }
+    if (thcActive || antiDiveActive || antiDiveReturnRequired || isSpikeHolding()) {
+        return zTestActive ? "ABORTED BUSY" : "BUSY";
+    }
+    if (!enablePinLow || digitalRead(ENABLE_PIN) != LOW) {
+        return zTestActive ? "ABORTED ENABLE" : "ENABLE";
+    }
+    if (!thcOnStabilized || digitalRead(THC_OFF_PIN) != HIGH) {
+        return zTestActive ? "ABORTED THC_OFF" : "THC_OFF";
+    }
+    if (!speedMonitor || speedMonitor->hasRecentStepEdge()) {
+        return zTestActive ? "ABORTED XY_MOTION" : "XY_MOTION";
+    }
+    if (zTestActive && uint32_t(millis() - zTestStartTime) >= Z_TEST_TIMEOUT_MS) {
+        return "ABORTED TIMEOUT";
+    }
+    return nullptr;
+}
+
+const char* THCController::startZTest() {
+    if (zTestActive || zTestResult || zOwnership != ZOwnership::CNC) {
+        return "BUSY";
+    }
+    if (const char* fault = zTestInterlock()) {
+        return fault;
+    }
+    if (stepper.currentPosition() > LONG_MAX - Z_TEST_STEPS) {
+        return "POSITION";
+    }
+    stopMotor();
+    stepper.setMaxSpeed(Z_TEST_SPEED);
+    stepper.setAcceleration(Z_TEST_ACCEL);
+    stepper.moveTo(stepper.currentPosition() + Z_TEST_STEPS);
+    zTestStartTime = millis();
+    zTestActive = true;
+    return nullptr;
+}
+
+void THCController::finishZTest(const char* result) {
+    stopMotor();
+    stepper.setMaxSpeed(STEPPER_MAX_SPEED);
+    stepper.setAcceleration(STEPPER_ACCELERATION);
+    zTestActive = false;
+    updateRelays();
+    zTestResult = result;
+}
+
+void THCController::cancelZTest() {
+    if (zTestActive) {
+        finishZTest("ABORTED STOP");
+    }
+}
+
+const char* THCController::takeZTestResult() {
+    const char* result = zTestResult;
+    zTestResult = nullptr;
+    return result;
 }
 
 void THCController::setSpeedMonitor(SpeedMonitor* monitor) {
@@ -220,6 +311,7 @@ void THCController::readAndFilterVoltage() {
     }
     const float raw = (reading / static_cast<float>(VOLTAGE_ADC_MAX)) *
                       5.0f * DEFAULT_VOLTAGEDIVIDER;
+    rawVoltage = raw;
 
     // === FAST filter trimmed rolling average + EMA (PID input) ===
     // Maintain a rolling window of raw ADC values. Once full, reject the
@@ -515,7 +607,7 @@ void THCController::updateTHCState(uint32_t currentTime) {
     cutMotionGateReady = speedMonitor != nullptr && speedMonitor->isCutMotionReady(currentTime);
 
     // Determine new THC state (thcOnStabilized prevents immediate activation)
-    const bool thcActiveNew = watchdogReady && adcVoltageValid && thcOff && thcOnStabilized &&
+    const bool thcActiveNew = !zTestActive && watchdogReady && adcVoltageValid && thcOff && thcOnStabilized &&
                               enablePinLow && plasmaPinLow && plasmaStabilized && arcDetected &&
                               cutMotionGateReady;
 
@@ -532,7 +624,7 @@ void THCController::updateTHCState(uint32_t currentTime) {
 }
 
 void THCController::updateRelays() {
-    if (!thcActive) {
+    if (!thcActive && !zTestActive) {
         if (zOwnership != ZOwnership::CNC) {
             stopMotor();
             digitalWrite(SWITCH1, HIGH);
@@ -650,6 +742,7 @@ void THCController::clearAntiDiveJustActivated() {
 }
 
 void THCController::reset() {
+    cancelZTest();
     resetPid();
     stopMotor();
     spikeHold = SpikeHold::Off;

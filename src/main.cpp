@@ -199,8 +199,7 @@ void loop() {
     // ------------------------------------------------------------------------
     // 7. Serial command processing and logging
     // ------------------------------------------------------------------------
-    const bool settingsIdle = thc.isIdleForSettings();
-    if (settingsIdle && correctionPending) {
+    if (correctionPending && thc.isIdleForSettings()) {
         thc.setCorrectionFactor(pendingCorrectionFactor);
         eeprom.scheduleSaveCorrectionFactor(pendingCorrectionFactor);
         correctionPending = false;
@@ -212,7 +211,8 @@ void loop() {
     // ------------------------------------------------------------------------
     // 8. Deferred EEPROM saves
     // ------------------------------------------------------------------------
-    if (settingsIdle) {
+    // A serial command may have started a Z test during this loop.
+    if (thc.isIdleForSettings()) {
         eeprom.update();
     }
 

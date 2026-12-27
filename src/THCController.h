@@ -42,6 +42,12 @@ public:
     // Motor update (called as often as possible)
     void runMotor();
 
+    // One fixed upward bench move. A null start result means accepted.
+    const char* startZTest();
+    void cancelZTest();
+    bool isZTestActive() const { return zTestActive; }
+    const char* takeZTestResult();
+
     // PID configuration
     void setSetpoint(float value);
     void setKp(double value);
@@ -73,7 +79,7 @@ public:
     bool isAntiDiveHolding() const { return antiDiveHolding; }
     bool isAntiDiveReturnRequired() const { return antiDiveReturnRequired; }
     bool isIdleForSettings() const {
-        return adcVoltageValid && !plasmaPinLow && !arcDetected && !antiDiveReturnRequired;
+        return !zTestActive && adcVoltageValid && !plasmaPinLow && !arcDetected && !antiDiveReturnRequired;
     }
     bool isSlowFilterConverged() const { return slowFilterConverged; }
     bool isEnableLow() const { return enablePinLow; }
@@ -174,6 +180,11 @@ private:
     ZOwnership zOwnership;
     uint32_t zRelayTransitionTimeUs;
 
+    bool zTestActive = false;
+    uint32_t zTestStartTime = 0;
+    const char* zTestResult = nullptr;
+    float rawVoltage = 0.0f;
+
     enum class SpikeHold : uint8_t { Off, Holding, Recovering };
     SpikeHold spikeHold = SpikeHold::Off;
     uint32_t spikeReturnTime = 0;
@@ -212,6 +223,8 @@ private:
     void updatePlasmaState(uint32_t currentTime);
     void updateTHCState(uint32_t currentTime);
     void updateRelays();
+    const char* zTestInterlock() const;
+    void finishZTest(const char* result);
     void stopMotor();
     void normalTHCControl(uint32_t sampleTimeUs);
     void resetPid();

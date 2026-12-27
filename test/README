@@ -11,7 +11,14 @@ suites, pass their directory names, for example:
     python test/run_host.py lcd firmware
 
 The host suites simulate GPIO, ADC, flash, USB and time. The firmware suite
-runs setup() and loop() with a failed display bus during a simulated cut.
+runs setup() and loop() with a failed display bus during a simulated cut
+and a serial TEST_Z_UP move. The control suites check the actual STEP and
+DIR outputs of AccelStepper with both polarities and two Z calibrations
+(50 and 200 steps/mm). To run the Z test regressions on their own:
+
+    python test/run_host.py control control_physical_arc firmware serial step_clock
+
+The tests count simulated pulses. They cannot establish actual motor travel.
 See the README bench procedure for checking hardware timing and Z polarity.
 
 "main copy.cpp" is a historical firmware snapshot.

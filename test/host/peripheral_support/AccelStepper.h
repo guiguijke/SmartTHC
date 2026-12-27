@@ -10,7 +10,7 @@ public:
     void setAcceleration(float) {}
     void setSpeed(float) {}
     void moveTo(long) {}
-    void run() {}
+    bool run() { return false; }
     void runSpeed() {}
     void setCurrentPosition(long value) { position = value; }
     long currentPosition() const { return position; }

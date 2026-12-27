@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -107,6 +108,13 @@ public:
         CHECK(condition());
     }
 
+    void prepareZTest() {
+        moving = false;
+        pinLevels[PLASMA_PIN] = HIGH;
+        setVoltage(0);
+        advance(1100000);
+    }
+
     void triggerLift() {
         setVoltage(DEFAULT_SETPOINT + 20);
         until([this] { return thc.isAntiDiveActive(); }, 200);
@@ -119,6 +127,95 @@ void allNewStepsUp(std::size_t firstStep) {
     for (std::size_t index = firstStep; index < stepDirections.size(); ++index) {
         CHECK(stepDirections[index] == (Z_DIR_INVERT ? LOW : HIGH));
     }
+}
+
+void testBenchTravel() {
+    // Cross the 32-bit millisecond rollover during the move.
+    Rig rig((0x100000000ULL - 2000) * 1000);
+    CHECK(rig.thc.startZTest() != nullptr);
+    rig.prepareZTest();
+    rig.thc.setMotorPosition(-73);
+    CHECK(rig.thc.startZTest() == nullptr);
+    CHECK(!rig.thc.isIdleForSettings() && !rig.thc.isTHCActive());
+    rig.until([] { return pinLevels[SWITCH1] == LOW; }, 25);
+    rig.advance((Z_RELAY_SETTLE_MS - 1) * 1000);
+    CHECK(stepDirections.empty() && !rig.thc.isZOwnershipReady());
+    CHECK(rig.thc.startZTest() != nullptr);
+    rig.until([&rig] { return !rig.thc.isZTestActive(); }, 4000);
+    const char* result = rig.thc.takeZTestResult();
+    CHECK(result && std::strcmp(result, "DONE") == 0);
+    CHECK(rig.thc.takeZTestResult() == nullptr);
+    CHECK(pinLevels[SWITCH1] == HIGH && pinLevels[SWITCH2] == HIGH);
+    rig.advance(500000);
+    CHECK(rig.thc.isIdleForSettings());
+    allNewStepsUp(0);
+    CHECK(stepDirections.size() == std::lround(5.0 * STEPS_PER_MM_Z));
+    CHECK(rig.thc.getMotorPosition() == -73 + Z_TEST_STEPS);
+
+    // A subsequent cut can acquire the relays and command downward motion.
+    rig.moving = true;
+    pinLevels[PLASMA_PIN] = LOW;
+    rig.setVoltage(DEFAULT_SETPOINT + 4);
+    rig.until([&rig] { return rig.thc.isZOwnershipReady(); }, 2000);
+    rig.advance(100000);
+    CHECK(rig.thc.startZTest() != nullptr);
+    CHECK(rig.thc.getMotorPosition() < -73 + Z_TEST_STEPS);
+}
+
+void testBenchInterlocks() {
+    Rig rig;
+    rig.prepareZTest();
+    interruptHandlers[STEP_X_PIN]();
+    CHECK(rig.thc.startZTest() != nullptr);
+    rig.advance(SPEED_INTERVAL * 1000);
+    CHECK(rig.thc.startZTest() != nullptr);
+    rig.advance((STEP_TIMEOUT + SPEED_INTERVAL) * 1000);
+    CHECK(rig.thc.startZTest() == nullptr);
+    pinLevels[ENABLE_PIN] = HIGH;
+    rig.advance(50000);
+    CHECK(!rig.thc.isZTestActive() && stepDirections.empty());
+    CHECK(rig.thc.startZTest() != nullptr);
+
+    // Verify both mid-move revocation and rejection while still inhibited.
+    const auto checkAbort = [](auto inhibit) {
+        Rig test;
+        test.prepareZTest();
+        CHECK(test.thc.startZTest() == nullptr);
+        test.advance(200000);
+        CHECK(test.thc.isZTestActive() && !stepDirections.empty());
+        const auto count = stepDirections.size();
+        inhibit(test);
+        test.tick();
+        CHECK(!test.thc.isZTestActive());
+        CHECK(pinLevels[SWITCH1] == HIGH && pinLevels[SWITCH2] == HIGH);
+        const char* result = test.thc.takeZTestResult();
+        CHECK(result && std::strncmp(result, "ABORTED ", 8) == 0);
+        CHECK(test.thc.startZTest() != nullptr);
+        test.prepareZTest();
+        CHECK(stepDirections.size() == count);
+    };
+    checkAbort([](Rig&) { pinLevels[ENABLE_PIN] = HIGH; });
+    checkAbort([](Rig&) { pinLevels[THC_OFF_PIN] = LOW; });
+    checkAbort([](Rig&) { interruptHandlers[STEP_Y_PIN](); });
+    checkAbort([](Rig& test) { test.thc.setWatchdogReady(false); });
+    checkAbort([](Rig& test) { test.setVoltage(110); }); // Before the EMA responds
+    checkAbort([](Rig&) { adcReading = VOLTAGE_ADC_MAX; });
+#if ARC_OK_PIN
+    checkAbort([](Rig&) { pinLevels[PLASMA_PIN] = LOW; });
+#endif
+}
+
+void testBenchTimeout() {
+    Rig rig;
+    rig.prepareZTest();
+    CHECK(rig.thc.startZTest() == nullptr);
+    rig.advance(100000);
+    const auto count = stepDirections.size();
+    timeUs += 5000000;
+    rig.tick();
+    rig.advance(50000);
+    CHECK(!rig.thc.isZTestActive() && stepDirections.size() == count);
+    CHECK(pinLevels[SWITCH1] == HIGH && pinLevels[SWITCH2] == HIGH);
 }
 
 void testRelayDelaysAndWatchdog() {
@@ -397,6 +494,9 @@ void testPersistentVoidSurvivesRevocationAndAdcBounce() {
 }
 
 int main() {
+    testBenchTravel();
+    testBenchInterlocks();
+    testBenchTimeout();
     testRelayDelaysAndWatchdog();
     testRailRevokesOwnership();
     testZeroThresholdAndClockRollover();

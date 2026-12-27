@@ -6,5 +6,6 @@
     "@AccelStepper/src/AccelStepper.cpp"
   ],
   "includes": ["test/host/control", "src", "@AccelStepper/src"],
-  "defines": ["ARDUINO=100", "USE_IMPERIAL=1", "ARC_OK_PIN=1", "DEFAULT_VOLTAGEDIVIDER=81.7"]
+  "defines": ["ARDUINO=100", "USE_IMPERIAL=1", "ARC_OK_PIN=1", "DEFAULT_VOLTAGEDIVIDER=81.7",
+              "Z_DIR_INVERT=1", "STEPS_PER_MM_Z=200.0"]
 }

@@ -21,6 +21,11 @@
 #include <ctype.h>
 #include <string.h>
 
+// A bench test can own the Z relays with regulation disabled.
+static bool isRegulating(const THCController* thc) {
+    return thc->isTHCActive() && thc->isZOwnershipReady();
+}
+
 SerialCommand::SerialCommand()
     : debugEnabled(false)
     , lastLogTime(0)
@@ -98,27 +103,49 @@ void SerialCommand::update(EEPROMManager* eeprom, THCController* thc, SpeedMonit
                            DisplayManager* display, float& tempCorrectionFactor) {
     output.send();
 
+    // Preserve the terminal response through serial backpressure, even with DEBUG off.
+    if (output.canQueueLine()) {
+        if (const char* result = thc->takeZTestResult()) {
+            output.print("TEST_Z_UP ");
+            output.println(result);
+        }
+    }
+
+    // Keep an expired line intact until LF so a suffix cannot start a move.
+    // Only motion requests expire. Partial STATUS and STOP remain valid.
+    if (commandLength && !commandStale &&
+        uint32_t(millis() - lastCommandByteMs) >= Z_TEST_RX_TIMEOUT_MS) {
+        commandStale = true;
+    }
+
     constexpr size_t MAX_RX_BYTES_PER_LOOP = 32;
     for (size_t i = 0; i < MAX_RX_BYTES_PER_LOOP && Serial.available() > 0; ++i) {
         const int byte = Serial.read();
         if (byte < 0) break;
 
         if (byte == '\n') {
-            if (commandTooLong) {
-                output.println("command too long");
+            if (commandError) {
+                output.println(commandError);
             } else {
                 commandBuffer[commandLength] = '\0';
                 processCommand(commandBuffer, eeprom, thc, speed, display, tempCorrectionFactor);
             }
             commandLength = 0;
-            commandTooLong = false;
+            commandError = nullptr;
+            commandStale = false;
             break;
         }
 
-        if (byte == '\0' || commandLength >= COMMAND_SIZE - 1) {
-            commandTooLong = true;
-        } else if (!commandTooLong) {
+        // Discard the whole line on overflow or binary input. Never execute a
+        // truncated prefix or treat a trailing control byte as whitespace.
+        if (commandError) continue;
+        if (commandLength >= COMMAND_SIZE - 1) {
+            commandError = "command too long";
+        } else if ((byte < ' ' && byte != '\t' && byte != '\r') || byte > '~') {
+            commandError = "invalid command byte";
+        } else {
             commandBuffer[commandLength++] = static_cast<char>(byte);
+            lastCommandByteMs = millis();
         }
     }
 }
@@ -142,6 +169,10 @@ void SerialCommand::processCommand(char* command, EEPROMManager* eeprom,
         }
         if (!thc->isAdcVoltageValid()) {
             output.println("EEPROM reset rejected: ADC unavailable; retry when voltage is valid");
+            return;
+        }
+        if (thc->isZTestActive()) {
+            output.println("EEPROM reset rejected: Z test active");
             return;
         }
         if (!thc->isIdleForSettings()) {
@@ -168,6 +199,29 @@ void SerialCommand::processCommand(char* command, EEPROMManager* eeprom,
     else if (strcmp(command, "STATUS") == 0) {
         printStatus(thc, speed, display);
     }
+    else if (strcmp(command, "TEST_Z_UP") == 0) {
+        if (commandStale) {
+            output.println("TEST_Z_UP REFUSED STALE");
+            return;
+        }
+        // Never start movement if we cannot queue the acknowledgement.
+        const char* reason = output.canQueueLine() ? thc->startZTest() : "TX_BUSY";
+        if (reason) {
+            output.print("TEST_Z_UP REFUSED ");
+            output.println(reason);
+        } else {
+            output.print("TEST_Z_UP ACCEPTED +");
+            output.print(Z_TEST_MM);
+            output.println(" mm");
+        }
+    }
+    else if (strcmp(command, "STOP") == 0) {
+        if (thc->isZTestActive()) {
+            thc->cancelZTest();
+        } else {
+            output.println("STOP No Z test active");
+        }
+    }
     else if (strcmp(command, "DEBUG") == 0) {
         debugEnabled = !debugEnabled;
         output.print("Debug logging: ");
@@ -183,7 +237,11 @@ void SerialCommand::processCommand(char* command, EEPROMManager* eeprom,
         output.println("LCD resync requested");
     }
     else if (strcmp(command, "HELP") == 0) {
-        output.println("Commands: RESET_EEPROM, STATUS, DEBUG, LCD_RESET, HELP");
+        output.println("Commands: RESET_EEPROM, STATUS, DEBUG, LCD_RESET, TEST_Z_UP, STOP, HELP");
+        output.print("TEST_Z_UP commands +");
+        output.print(Z_TEST_MM);
+        output.println(" mm. Disconnect plasma, idle CNC, check clearance both ways.");
+        output.println("STOP cancels TEST_Z_UP only.");
         output.println("Log format: 'st=' = periodic snapshot, 'EV:' = state transition");
     }
     else {
@@ -196,6 +254,7 @@ void SerialCommand::processCommand(char* command, EEPROMManager* eeprom,
 const char* SerialCommand::currentStateLabel(THCController* thc, SpeedMonitor* speed) {
     if (!thc->isWatchdogReady())      return "WDT_FAULT";
     if (!thc->isAdcVoltageValid())    return "ADC_INVALID";
+    if (thc->isZTestActive())         return "Z_TEST";
     if (!thc->isPlasmaActive())       return "PLASMA_OFF";
     if (!thc->isPlasmaStabilized())   return "WAIT_STAB";
     if (!thc->isTHCOff())             return "THC_SIG_OFF";
@@ -217,7 +276,7 @@ void SerialCommand::detectEvents(unsigned long currentTime, THCController* thc, 
     const bool arc       = thc->isArcDetected();
     const bool stab      = thc->isPlasmaStabilized();
     const bool thcSig    = thc->isTHCOff();
-    const bool thcActive = thc->isZOwnershipReady();
+    const bool thcActive = isRegulating(thc);
     const bool adActive  = thc->isAntiDiveActive();
     const bool adHolding = thc->isAntiDiveHolding();
     const bool motion    = thc->isCutMotionGateReady();
@@ -370,7 +429,7 @@ void SerialCommand::logStatus(unsigned long currentTime, THCController* thc, Spe
         lastArcDetected    = thc->isArcDetected();
         lastStabilized     = thc->isPlasmaStabilized();
         lastThcSig         = thc->isTHCOff();
-        lastThcActive      = thc->isZOwnershipReady();
+        lastThcActive      = isRegulating(thc);
         lastSpikeHold      = thc->isSpikeHolding();
         lastAntiDiveActive = thc->isAntiDiveActive();
         lastAntiDiveHolding = thc->isAntiDiveHolding();
@@ -415,7 +474,7 @@ void SerialCommand::printStatus(THCController* thc, SpeedMonitor* speed, Display
     output.print("pid_out="); output.println(thc->getPidOutput(), 0);
     output.print("speed="); output.println(speed->getFilteredSpeed(), 0);
     output.print("z_pos="); output.println(thc->getMotorPosition());
-    output.print("thc_active="); output.println(thc->isZOwnershipReady() ? "yes" : "no");
+    output.print("thc_active="); output.println(isRegulating(thc) ? "yes" : "no");
     output.print("anti_dive="); output.println(thc->isAntiDiveHolding() ? "hold" : thc->isAntiDiveActive() ? "yes" : "no");
     output.print("anti_dive_return_required="); output.println(thc->isAntiDiveReturnRequired() ? "yes" : "no");
     output.print("adc_valid="); output.println(thc->isAdcVoltageValid() ? "yes" : "no");
@@ -429,7 +488,7 @@ void SerialCommand::printStatus(THCController* thc, SpeedMonitor* speed, Display
     output.print("lcd_resyncs="); output.println(lcd.resyncs);
     output.print("lcd_periodic_refreshes="); output.println(lcd.periodicRefreshes);
     output.print("serial_dropped_lines="); output.println(output.droppedLines());
-    if (!thc->isZOwnershipReady()) {
+    if (!isRegulating(thc)) {
         output.print("thc_inactive_reason="); output.println(currentStateLabel(thc, speed));
     }
     output.discardIfIncomplete(start);

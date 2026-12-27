@@ -38,6 +38,7 @@ void partialAndOversizedInput() {
     Fixture fixture;
     Serial.feed(" st");
     fixture.tick();
+    hostMillis += Z_TEST_RX_TIMEOUT_MS;
     fixture.tick();
     assert(Serial.tx.empty());
     Serial.feed("AtUs \r\n");
@@ -58,8 +59,96 @@ void partialAndOversizedInput() {
     fixture.drain();
     assert(fixture.tempFactor == 1.25f);
     assert(Serial.tx.find("command too long\r\n") != std::string::npos);
-    assert(Serial.tx.find("Commands: RESET_EEPROM, STATUS, DEBUG, LCD_RESET, HELP") != std::string::npos);
+    assert(Serial.tx.find("TEST_Z_UP, STOP, HELP") != std::string::npos);
+    assert(Serial.tx.find("STOP cancels TEST_Z_UP only.") != std::string::npos);
+}
 
+void zTestRequiresAnExactCommand() {
+    Fixture fixture;
+    Serial.feed("TEST_Z_UP\nSTOP\n");
+    fixture.drain();
+    assert(Serial.tx == "TEST_Z_UP REFUSED WDT\r\nSTOP No Z test active\r\n");
+
+    fixture.thc.begin();
+    fixture.thc.setWatchdogReady(true);
+    fixture.thc.setSpeedMonitor(&fixture.speed);
+    hostPinStates[ENABLE_PIN] = LOW;
+    hostAdcReading = 0;
+    const auto advance = [&fixture](int elapsed) {
+        for (int i = 0; i < elapsed; ++i) {
+            fixture.speed.update(++hostMillis);
+            fixture.thc.update(hostMillis);
+            fixture.commands.logStatus(hostMillis, &fixture.thc, &fixture.speed);
+            fixture.tick();
+        }
+    };
+    advance(1200);
+    Serial.tx.clear();
+    Serial.feed("TEST_Z_UP 5\nTEST_Z_UPX\nTEST_Z_UP" + std::string(80, ' ') + "\n");
+    for (char byte : {'\0', '\v', '\f', '\x7f', static_cast<char>(0xff)}) {
+        Serial.feed(std::string("TEST_Z_UP") + byte + "\n");
+    }
+    fixture.drain();
+    assert(!fixture.thc.isZTestActive());
+    assert(Serial.tx.find("ACCEPTED") == std::string::npos);
+    assert(Serial.tx.find("command too long") != std::string::npos);
+    assert(Serial.tx.find("invalid command byte") != std::string::npos);
+
+    for (const char* prefix : {"TEST_Z_UP", "TEST_Z_UP\r", "TEST_", " "}) {
+        Serial.tx.clear();
+        Serial.feed(prefix);
+        fixture.tick();
+        hostMillis += Z_TEST_RX_TIMEOUT_MS;
+        const std::string partial(prefix);
+        if (partial == "TEST_") Serial.feed("Z_UP");
+        if (partial == " ") Serial.feed("TEST_Z_UP");
+        fixture.tick();
+        Serial.feed("\n");
+        fixture.drain();
+        assert(!fixture.thc.isZTestActive());
+        assert(Serial.tx == "TEST_Z_UP REFUSED STALE\r\n");
+    }
+
+    Serial.tx.clear();
+    Serial.feed(" teSt_z_uP");
+    fixture.drain();
+    assert(!fixture.thc.isZTestActive());
+    hostMillis += Z_TEST_RX_TIMEOUT_MS - 1;
+    Serial.feed(" \r\nTEST_Z_UP\nRESET_EEPROM\n");
+    fixture.drain();
+    assert(fixture.thc.isZTestActive());
+    assert(Serial.tx == "TEST_Z_UP ACCEPTED +5 mm\r\nTEST_Z_UP REFUSED BUSY\r\n"
+                        "EEPROM reset rejected: Z test active\r\n");
+    assert(fixture.tempFactor == 1.25f);
+
+    Serial.feed("DEBUG\n");
+    advance(Z_RELAY_SETTLE_MS + 10);
+    Serial.feed("STATUS\nDEBUG\n");
+    fixture.drain();
+    assert(Serial.tx.find("state=Z_TEST\r\n") != std::string::npos);
+    assert(Serial.tx.find("thc_active=no\r\n") != std::string::npos);
+    assert(Serial.tx.find("z_owned=yes\r\n") != std::string::npos);
+    assert(Serial.tx.find(" THC active (") == std::string::npos);
+
+    // STOP must cancel even with a full TX queue. Report the result once
+    // when the transport drains and never replay a rejected move.
+    Serial.tx.clear();
+    for (int i = 0; i < 50; ++i) {
+        Serial.feed("unknown\n");
+        fixture.tick(0);
+    }
+    Serial.feed("sT");
+    fixture.tick(0);
+    hostMillis += Z_TEST_RX_TIMEOUT_MS;
+    Serial.feed("op\nTEST_Z_UP\n");
+    fixture.tick(0);
+    assert(!fixture.thc.isZTestActive());
+    fixture.tick(0);
+    fixture.drain();
+    assert(!fixture.thc.isZTestActive());
+    const auto result = Serial.tx.find("TEST_Z_UP ABORTED STOP\r\n");
+    assert(result != std::string::npos);
+    assert(Serial.tx.find("TEST_Z_UP ABORTED", result + 1) == std::string::npos);
 }
 
 void resetRequiresIdleAndValidAdc() {
@@ -148,6 +237,11 @@ void countLiftsWhenDebugIsOff() {
 
     run(4000);
     assert(fixture.thc.isZOwnershipReady());
+    Serial.feed("TEST_Z_UP\nSTOP\n");
+    run(5);
+    assert(Serial.tx.find("TEST_Z_UP REFUSED ") != std::string::npos);
+    assert(Serial.tx.find("STOP No Z test active") != std::string::npos);
+    assert(fixture.thc.isTHCActive() && fixture.thc.isZOwnershipReady());
     Serial.feed("DEBUG\n");
     run(5);
     hostAdcReading = 11000;
@@ -190,7 +284,8 @@ void countLiftsWhenDebugIsOff() {
 int main() {
     partialAndOversizedInput();
     resetRequiresIdleAndValidAdc();
+    zTestRequiresAnExactCommand();
     saturatedTransportDropsWholeLines();
     countLiftsWhenDebugIsOff();
-    std::cout << "Serial partial input, overflow, status, reset and TX backpressure passed\n";
+    std::cout << "Serial framing, status, reset, Z test and TX backpressure passed\n";
 }

@@ -43,6 +43,7 @@ private:
 
         size_t write(uint8_t byte) override;
         void send();
+        bool canQueueLine() const { return BUFFER_SIZE - count >= LINE_SIZE; }
         unsigned long droppedLines() const { return dropped; }
         Checkpoint checkpoint() const { return {count, queued, dropped}; }
         void discardIfIncomplete(Checkpoint start);
@@ -64,7 +65,9 @@ private:
     Output output;
     char commandBuffer[COMMAND_SIZE]{};
     size_t commandLength = 0;
-    bool commandTooLong = false;
+    const char* commandError = nullptr;
+    uint32_t lastCommandByteMs = 0;
+    bool commandStale = false;
 
     bool debugEnabled;
     unsigned long lastLogTime;

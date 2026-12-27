@@ -11,14 +11,14 @@ extern EEPROMManager eeprom;
 extern THCController thc;
 
 // Each loop gets a 50 us slot. Simulate a 5 kHz step source using the real ISR.
-static void runLoops(unsigned milliseconds) {
+static void runLoops(unsigned milliseconds, bool moving = true) {
     for (unsigned i = 0; i < milliseconds * 20; ++i) {
         hostSubMillisUs += 50;
         if (hostSubMillisUs == 1000) {
             hostSubMillisUs = 0;
             ++hostMillis;
         }
-        if (hostSubMillisUs % 200 == 0) SpeedMonitor::onStepX();
+        if (moving && hostSubMillisUs % 200 == 0) SpeedMonitor::onStepX();
         loop();
     }
 }
@@ -50,6 +50,7 @@ int main() {
     Serial.feed("TUS\n");
     runLoops(100);
     assert(Serial.tx.find("state=THC_ACTIVE") != std::string::npos);
+    assert(Serial.tx.find(std::string("firmware_version=") + FIRMWARE_VERSION + "\r\n") != std::string::npos);
     assert(Serial.tx.find("lcd_ready=no") != std::string::npos);
 
     nextScreen();
@@ -78,4 +79,36 @@ int main() {
     THCParameters persisted;
     rebooted.loadParameters(persisted);
     assert(std::fabs(persisted.correctionFactor - 1.01f) < 0.0001f);
+
+    // Test the complete serial-to-motor path with a stuck LCD bus and no XY source.
+    hostPinStates[ENABLE_PIN] = LOW;
+    runLoops(700, false);
+    Serial.tx.clear();
+    Serial.capacity = 4096;
+    Serial.feed("test_z_up\r\nSTATUS\nTEST_Z_UP\nRESET_EEPROM\n");
+    runLoops(100, false);
+    assert(Serial.tx.find("TEST_Z_UP ACCEPTED") != std::string::npos);
+    assert(Serial.tx.find("state=Z_TEST") != std::string::npos);
+    assert(Serial.tx.find("TEST_Z_UP REFUSED BUSY") != std::string::npos);
+    assert(Serial.tx.find("EEPROM reset rejected") != std::string::npos);
+    const auto writes = EEPROM.writes;
+    eeprom.scheduleSaveSetpoint(115.0f);
+    runLoops(1400, false);
+    assert(EEPROM.writes == writes && thc.getMotorPosition() > stopped);
+    runLoops(2000, false);
+    assert(EEPROM.writes > writes && thc.getMotorPosition() == stopped + Z_TEST_STEPS);
+    assert(Serial.tx.find("TEST_Z_UP DONE") != std::string::npos);
+
+    Serial.tx.clear();
+    Serial.feed("TEST_Z_UP\n");
+    runLoops(250, false);
+    assert(thc.isZTestActive());
+    Serial.feed("STOP\n");
+    runLoops(5, false);
+    assert(Serial.tx.find("TEST_Z_UP ABORTED STOP") != std::string::npos);
+    const long cancelled = thc.getMotorPosition();
+    assert(cancelled > stopped + Z_TEST_STEPS && cancelled < stopped + 2 * Z_TEST_STEPS);
+    runLoops(3000, false);
+    assert(!thc.isZTestActive() && thc.getMotorPosition() == cancelled);
+    assert(hostPinStates[SWITCH1] == HIGH && hostPinStates[SWITCH2] == HIGH);
 }

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [2.9.0] - 2026-12-27
+
+- Added `TEST_Z_UP` for a single 5 mm Z direction check at up to 2 mm/s on both metric and imperial builds. Disconnect the plasma source, keep the CNC idle and allow clearance in both directions. No simulated arc or X/Y pulses are needed. Verify travel visually and restore the CNC Z reference afterwards.
+- `STATUS` reports `state=Z_TEST`. The serial monitor reports acceptance, refusal, completion or interruption with debug logging off. `STOP` cancels only the bench test. There is no automatic return.
+- The test respects the relay settling interval, ENABLE and THC_OFF. A single X/Y step edge, arc detection, a watchdog or ADC fault, or a five-second timeout interrupts the move. Duplicate requests during motion and incomplete movement commands left idle for two seconds are refused.
+- Added regressions for both Z polarities, 50 and 200 steps/mm, motion cancellation, serial input and an unresponsive LCD bus. PID defaults, cutting speeds and the settings format are unchanged from v2.8.0.
+
 ## [2.8.0] - 2026-12-20
 
 - The THC now holds Z in place when the fast arc voltage exceeds the setpoint and rises above the slow reference by more than the anti-dive threshold. This protects against a downward correction during a brief spike, including the first 2 seconds of THC activation. PID control resumes after 30 ms clear of the spike. A sustained rise can still trigger the normal anti-dive lift once armed.

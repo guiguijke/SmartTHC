@@ -31,6 +31,7 @@ volatile uint16_t SpeedMonitor::stepCountX = 0;
 volatile uint16_t SpeedMonitor::stepCountY = 0;
 volatile uint32_t SpeedMonitor::lastStepXTicks = 0;
 volatile uint32_t SpeedMonitor::lastStepYTicks = 0;
+volatile bool SpeedMonitor::edgePending = false;
 
 SpeedMonitor::SpeedMonitor()
     : cutSpeed(DEFAULT_CUT_SPEED)
@@ -95,9 +96,20 @@ void SpeedMonitor::calculateSpeed(uint32_t currentTime) {
     noInterrupts();
     uint16_t tempX = stepCountX;
     uint16_t tempY = stepCountY;
+    const bool sawEdge = edgePending;
+    edgePending = false;
     stepCountX = 0;
     stepCountY = 0;
     interrupts();
+
+    // The bench move must stop even for a single edge rejected by the
+    // speed filter. Keep this latch independent of the cutting thresholds.
+    if (sawEdge) {
+        edgeRecent = true;
+        lastEdgeTime = currentTime;
+    } else if (currentTime - lastEdgeTime > STEP_TIMEOUT) {
+        edgeRecent = false;
+    }
 
     // Calculate speed
     float torchSpeed = 0.0f;
@@ -170,9 +182,17 @@ bool SpeedMonitor::isCutMotionReady(uint32_t currentTime) {
     return cutMotionReady;
 }
 
+bool SpeedMonitor::hasRecentStepEdge() const {
+    noInterrupts();
+    const bool pending = edgePending;
+    interrupts();
+    return pending || edgeRecent;
+}
+
 // Interrupt handlers
 void SpeedMonitor::onStepX() {
     const uint32_t now = stepTicks();
+    edgePending = true;
     if (now - lastStepXTicks > DEBOUNCE_TICKS) {
         stepCountX++;
     }
@@ -181,6 +201,7 @@ void SpeedMonitor::onStepX() {
 
 void SpeedMonitor::onStepY() {
     const uint32_t now = stepTicks();
+    edgePending = true;
     if (now - lastStepYTicks > DEBOUNCE_TICKS) {
         stepCountY++;
     }
